@@ -116,25 +116,62 @@ impl SearchEngine {
     }
 
     pub fn search(&self, query: &str) -> Vec<SearchItem> {
+        let started = std::time::Instant::now();
         let q = query.trim();
         if q.is_empty() {
+            // 呼出路径同样在共享连接锁内组装，锁等待/持有一并计时（#21）
+            let lock_at = std::time::Instant::now();
             let conn = self.conn();
+            let clip_wait_ms = ms(lock_at.elapsed());
+            let hold_at = std::time::Instant::now();
             let mut items = assemble_opening(&self.plugins, &conn);
             // 空面板即启动台：最近剪贴板之后附最常用应用（frecency，仅真实
             // 启动过的），呼出 → Enter 即启动，不必先打字
             let launches = apps::load_launch_counts(&conn);
             items.extend(self.apps.index.top_launch_items(&launches, 4));
-            // 插件入口不在此拼入：已迁至结果区与底栏之间的常驻工具 Dock
-            // （tool_entries 命令供给），列表只留内容，黄金地产还给剪贴板/应用。
-            // 可发现性由常驻 Dock 承接，不再依赖空面板列表
+            let clip_hold_ms = ms(hold_at.elapsed());
+            drop(conn);
+            diag::log_stage(
+                "open",
+                ms(started.elapsed()),
+                &[
+                    ("clip_wait_ms", format!("{clip_wait_ms:.2}")),
+                    ("clip_hold_ms", format!("{clip_hold_ms:.2}")),
+                    ("items", items.len().to_string()),
+                ],
+            );
             return items;
         }
         // 万能输入框：对输入框内容先跑一轮即时识别（键入/粘贴即识别），
         // 命中条目置顶于常规结果之前。probe/detect 产出的 json/tool/port/info
         // 是内容动作行，必须留在列表；插件入口只来自 fallback_entry()，经
         // tool_entries 命令供给常驻 Dock，绝不按 kind 从结果里拆分
+        let probe_at = std::time::Instant::now();
         let mut items = probe_all(&self.plugins, q);
-        items.extend(run_parallel(&self.plugins, q, &self.clip));
+        let probe_ms = ms(probe_at.elapsed());
+        let (parallel, sources, join_ms) = run_parallel(&self.plugins, q, &self.clip);
+        items.extend(parallel);
+        let total_ms = ms(started.elapsed());
+        let detail: Vec<(&str, f64)> = sources.iter().map(|s| (s.id, s.run_ms)).collect();
+        // 采样未命中时不格式化（明细 Vec 仍有一次几十纳秒的小分配，#21）
+        diag::log_search_perf(&diag::SearchPerf {
+            req: diag::next_req(),
+            qlen: q.chars().count(),
+            total_ms,
+            probe_ms,
+            join_ms,
+            clip_wait_ms: sources
+                .iter()
+                .filter(|s| s.needs_conn)
+                .map(|s| s.wait_ms)
+                .sum(),
+            clip_hold_ms: sources
+                .iter()
+                .filter(|s| s.needs_conn)
+                .map(|s| s.run_ms)
+                .sum(),
+            sources: &detail,
+        });
         items
     }
 
@@ -292,6 +329,21 @@ fn entry_conflicts<'a>(
     out
 }
 
+/// 单源耗时（#21）：wait_ms 仅 needs_conn 源有值（等共享连接锁），
+/// 其余源并行执行，run_ms 即插件自身耗时
+#[derive(Debug)]
+struct SourceTiming {
+    id: &'static str,
+    run_ms: f64,
+    wait_ms: f64,
+    /// 是否走共享连接锁：锁等待恰为 0 时也要能归入 clip_wait/hold 汇总
+    needs_conn: bool,
+}
+
+fn ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
 /// 插件并行执行：总延迟从"串行求和"变"最慢一路"（files 的 HTTP 超时 250ms 与
 /// winsys 的窗口枚举不再逐个叠加在每次击键上）。输出按注册序回槽，展示顺序与
 /// 串行版完全一致。needs_conn 的插件留在当前线程——rusqlite Connection 非 Sync
@@ -305,30 +357,73 @@ fn run_parallel(
     plugins: &[std::sync::Arc<dyn plugin::Plugin>],
     q: &str,
     clip: &Mutex<Connection>,
-) -> Vec<SearchItem> {
+) -> (Vec<SearchItem>, Vec<SourceTiming>, f64) {
     let mut slots: Vec<Option<Vec<SearchItem>>> = (0..plugins.len()).map(|_| None).collect();
-    std::thread::scope(|scope| {
+    // (注册序, 计时)：并行程按完成顺序回收，最后按注册序排序保证日志稳定
+    let mut timings: Vec<(usize, SourceTiming)> = Vec::new();
+    let join_ms = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for (i, p) in plugins.iter().enumerate() {
             if plugin_off(p.as_ref()) || p.needs_conn() {
                 continue;
             }
-            handles.push((i, scope.spawn(move || p.search(q, None))));
+            let id = p.id();
+            handles.push((
+                i,
+                id,
+                scope.spawn(move || {
+                    let at = std::time::Instant::now();
+                    let items = p.search(q, None);
+                    (items, ms(at.elapsed()))
+                }),
+            ));
         }
         for (i, p) in plugins.iter().enumerate() {
             if plugin_off(p.as_ref()) || !p.needs_conn() {
                 continue;
             }
+            let id = p.id();
             // clip 锁只在真正查库的插件上短暂持有：其余源的 HTTP/窗口枚举
-            // 已并行到各自线程，不会拖住共用这把锁的 vault 与设置操作
+            // 已并行到各自线程，不会拖住共用这把锁的 vault 与设置操作。
+            // lock 等待与持有时长分开记——前者反映排队，后者才是拖住别人的部分
+            let wait_at = std::time::Instant::now();
             let conn = clip.lock().expect("clip db poisoned");
+            let wait_ms = ms(wait_at.elapsed());
+            let run_at = std::time::Instant::now();
             slots[i] = Some(p.search(q, Some(&conn)));
+            let run_ms = ms(run_at.elapsed());
+            timings.push((
+                i,
+                SourceTiming {
+                    id,
+                    run_ms,
+                    wait_ms,
+                    needs_conn: true,
+                },
+            ));
         }
-        for (i, h) in handles {
-            slots[i] = Some(h.join().unwrap_or_default());
+        let join_at = std::time::Instant::now();
+        for (i, id, h) in handles {
+            let (items, run_ms) = h.join().unwrap_or_default();
+            slots[i] = Some(items);
+            timings.push((
+                i,
+                SourceTiming {
+                    id,
+                    run_ms,
+                    wait_ms: 0.0,
+                    needs_conn: false,
+                },
+            ));
         }
+        ms(join_at.elapsed())
     });
-    slots.into_iter().flatten().flatten().collect()
+    timings.sort_by_key(|(i, _)| *i);
+    (
+        slots.into_iter().flatten().flatten().collect(),
+        timings.into_iter().map(|(_, t)| t).collect(),
+        join_ms,
+    )
 }
 
 /// 设置页插件状态
@@ -673,17 +768,59 @@ mod plugin_tests {
                 met: std::sync::Arc::clone(&met_b),
             }),
         ];
-        let items = super::run_parallel(&plugins, "x", &conn);
+        let (items, timings, _join_ms) = super::run_parallel(&plugins, "x", &conn);
         let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(
             ids,
             vec!["tag:a", "tag:conn", "tag:b"],
             "并行执行输出应保持注册顺序"
         );
+        assert_eq!(timings.len(), 3, "每个启用的源都应有一条计时");
         assert!(
             met_a.load(std::sync::atomic::Ordering::Relaxed)
                 && met_b.load(std::sync::atomic::Ordering::Relaxed),
             "两个探针应在会合门上相遇（超时 = 被串行执行）"
         );
+    }
+
+    #[test]
+    fn 单源计时按注册序且覆盖耗时长() {
+        struct SlowPlugin {
+            name: &'static str,
+            delay_ms: u64,
+            needs_conn: bool,
+        }
+        impl plugin::Plugin for SlowPlugin {
+            fn id(&self) -> &'static str {
+                self.name
+            }
+            fn needs_conn(&self) -> bool {
+                self.needs_conn
+            }
+            fn search(&self, _q: &str, _c: Option<&Connection>) -> Vec<SearchItem> {
+                std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+                Vec::new()
+            }
+        }
+        let conn = Mutex::new(mem_conn());
+        let plugins: Vec<std::sync::Arc<dyn plugin::Plugin>> = vec![
+            std::sync::Arc::new(SlowPlugin {
+                name: "plain",
+                delay_ms: 0,
+                needs_conn: false,
+            }),
+            std::sync::Arc::new(SlowPlugin {
+                name: "db",
+                delay_ms: 5,
+                needs_conn: true,
+            }),
+        ];
+        let (items, timings, join_ms) = super::run_parallel(&plugins, "x", &conn);
+        assert!(items.is_empty());
+        let ids: Vec<&str> = timings.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec!["plain", "db"], "计时按注册序，不按完成顺序");
+        let db = timings.iter().find(|t| t.id == "db").unwrap();
+        assert!(db.run_ms >= 4.0, "5ms 延迟应被记到 run_ms：{db:?}");
+        assert!(db.wait_ms >= 0.0 && join_ms >= 0.0);
     }
 }

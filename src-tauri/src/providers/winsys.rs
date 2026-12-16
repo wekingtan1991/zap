@@ -27,8 +27,14 @@ fn snapshot() -> Arc<Vec<WinEntry>> {
     {
         return list.clone();
     }
+    let at = std::time::Instant::now();
     let list = Arc::new(enumerate());
+    let windows = list.len();
     *guard = Some((Instant::now(), list.clone()));
+    let rebuild_ms = at.elapsed().as_secs_f64() * 1000.0;
+    // 落日志必须在释放快照锁之后：日志是文件 IO，不能拖长击键路径的持锁时间
+    drop(guard);
+    super::diag::log_stage("winsys", rebuild_ms, &[("windows", windows.to_string())]);
     list
 }
 
@@ -238,6 +244,9 @@ pub fn force_foreground(hwnd_val: isize) -> bool {
 pub struct WinsysPlugin;
 
 impl super::plugin::Plugin for WinsysPlugin {
+    fn id(&self) -> &'static str {
+        "winsys"
+    }
     fn search(&self, query: &str, _conn: Option<&rusqlite::Connection>) -> Vec<SearchItem> {
         search(query, 5)
     }

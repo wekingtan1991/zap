@@ -51,6 +51,9 @@ pub fn fallback(query: &str) -> Vec<SearchItem> {
 pub struct WebPlugin;
 
 impl super::plugin::Plugin for WebPlugin {
+    fn id(&self) -> &'static str {
+        "web"
+    }
     fn search(&self, query: &str, _conn: Option<&rusqlite::Connection>) -> Vec<SearchItem> {
         fallback(query)
     }

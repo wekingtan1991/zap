@@ -210,6 +210,9 @@ fn item_from_result(r: &serde_json::Value, i: usize) -> Option<SearchItem> {
 pub struct FilesPlugin;
 
 impl super::plugin::Plugin for FilesPlugin {
+    fn id(&self) -> &'static str {
+        "files"
+    }
     fn search(&self, query: &str, _conn: Option<&rusqlite::Connection>) -> Vec<SearchItem> {
         search(query, 8)
     }

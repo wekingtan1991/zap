@@ -240,6 +240,9 @@ pub fn get_by_id(conn: &Connection, id: i64) -> Option<String> {
 pub struct ClipboardPlugin;
 
 impl super::plugin::Plugin for ClipboardPlugin {
+    fn id(&self) -> &'static str {
+        "clipboard"
+    }
     fn needs_conn(&self) -> bool {
         true
     }

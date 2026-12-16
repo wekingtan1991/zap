@@ -263,8 +263,11 @@ const waitForSearch = async (pre, deadlineMs = 6000) => {
   return { snap, searchInvoke };
 };
 
-// M3：三组查询，每组 键入 →（未触发则 setter 兜底）等收敛 → 收四段时间
-const QUERIES = ['set', 'json', 'note'];
+// M3：查询组（默认三组；ZAP_BENCH_QUERIES 可传逗号分隔的自定义列表，#21 基线采样用）
+const QUERIES = process.env.ZAP_BENCH_QUERIES
+  ? process.env.ZAP_BENCH_QUERIES.split(',').map((s) => s.trim()).filter(Boolean)
+  : ['set', 'json', 'note'];
+const JSON_OUT = process.env.ZAP_BENCH_JSON === '1';
 const results = [];
 for (const q of QUERIES) {
   const pre = await snapshot();
@@ -300,12 +303,16 @@ for (const q of QUERIES) {
   await sleep(400);
 }
 
-console.log('\nM3 搜索端到端（smoke 实例，主指标=末键→渲染；键入节奏 15ms/字符）：');
-for (const r of results) {
-  if (r.miss) console.log(`${r.query.padEnd(8)} 未捕获（超时）· 现场=${r.dbg}`);
-  else if (r.totalOnly) console.log(`${r.query.padEnd(8)} 键入全程 ${r.typeMs}ms · 末键→渲染 ${r.finalMs ?? '?'}ms（invoke 钩子未命中，分段不可用）`);
-  else if (r.invokeToReply !== null) console.log(`${r.query.padEnd(8)} 键入全程 ${r.typeMs}ms · 键入→invoke ${r.typeToInvoke} · invoke→回执 ${r.invokeToReply} · 回执→渲染 ${r.replyToCommit} · 末键→渲染 ${r.finalMs}ms [${r.layer}]`);
-  else console.log(`${r.query.padEnd(8)} 键入全程 ${r.typeMs}ms · 键入→IPC发送 ${r.typeToInvoke} · 发送→渲染 ${r.sendToCommit} · 末键→渲染 ${r.finalMs}ms [${r.layer}]`);
+if (!JSON_OUT) {
+  console.log('\nM3 搜索端到端（smoke 实例，主指标=末键→渲染；键入节奏 15ms/字符）：');
+  for (const r of results) {
+    if (r.miss) console.log(`${r.query.padEnd(8)} 未捕获（超时）· 现场=${r.dbg}`);
+    else if (r.totalOnly) console.log(`${r.query.padEnd(8)} 键入全程 ${r.typeMs}ms · 末键→渲染 ${r.finalMs ?? '?'}ms（invoke 钩子未命中，分段不可用）`);
+    else if (r.invokeToReply !== null) console.log(`${r.query.padEnd(8)} 键入全程 ${r.typeMs}ms · 键入→invoke ${r.typeToInvoke} · invoke→回执 ${r.invokeToReply} · 回执→渲染 ${r.replyToCommit} · 末键→渲染 ${r.finalMs}ms [${r.layer}]`);
+    else console.log(`${r.query.padEnd(8)} 键入全程 ${r.typeMs}ms · 键入→IPC发送 ${r.typeToInvoke} · 发送→渲染 ${r.sendToCommit} · 末键→渲染 ${r.finalMs}ms [${r.layer}]`);
+  }
+} else {
+  console.log(`__BENCH_JSON__${JSON.stringify(results)}`);
 }
 
 killAll();

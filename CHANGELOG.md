@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### 诊断
+
+- **搜索与卡死的可观测性（#21）**：`zap.log` 新增 `perf` 行——每次搜索按源记耗时（probe / 各源 / join / clip 锁等待与持有 / 总耗时），并记录应用索引刷新、UWP COM 枚举、图标补齐、窗口快照与空面板呼出；默认 1/10 采样、慢请求阈值（100ms）保底，热路径只做有界入队、由后台线程落盘（格式化+入队约 11µs/次，不足 P95 的 0.1%）；日志只记 query 长度，不记原文、剪贴板内容与路径。前端 dev 模式输出 `[zap] search perf`（invoke → 回执 → DOM commit）。新增 `docs/diagnostics.md`：字段表、采样开关（`ZAP_PERF_SAMPLE` / `ZAP_PERF_SLOW_MS`）与 Windows dump 采集/线程排查指引
+
 ## [0.20.2] — 2026-11-24
 
 ### 修复

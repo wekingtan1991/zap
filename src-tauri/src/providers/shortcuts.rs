@@ -121,6 +121,9 @@ impl ShortcutsPlugin {
 }
 
 impl super::plugin::Plugin for ShortcutsPlugin {
+    fn id(&self) -> &'static str {
+        "shortcuts"
+    }
     fn search(&self, query: &str, _conn: Option<&Connection>) -> Vec<SearchItem> {
         let Some((sc, arg)) = self.match_query(query) else {
             return Vec::new();
