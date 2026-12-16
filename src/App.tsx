@@ -8,6 +8,7 @@ import React, {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { toast } from "sonner";
 import { Lock, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -44,6 +45,10 @@ import {
 } from "@/views/appTypes";
 import { renderSubViews } from "@/views/SubViews";
 import { formatSearchPerf, type SearchTiming } from "@/lib/perf";
+import {
+  mergeSearchPartial,
+  type SearchPartialPayload,
+} from "@/lib/searchStream";
 
 function AppView() {
   const [query, setQuery] = useState("");
@@ -78,6 +83,8 @@ function AppView() {
   }, [items]);
   const [active, setActive] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [panelVisible, setPanelVisible] = useState(false);
+  const [shownTick, setShownTick] = useState(0);
   const [view, setView] = useState<View>({ kind: "main" });
   const inputRef = useRef<HTMLInputElement>(null);
   const queryRef = useRef("");
@@ -98,6 +105,17 @@ function AppView() {
   const panelRef = useRef<HTMLDivElement>(null);
   /// 结果滚动容器：query 变化时回滚顶部（见滚动重置 effect 注释）
   const resultsRef = useRef<HTMLDivElement>(null);
+  /// #22 流式搜索：items/active 的同步镜像供慢批事件回调读取最新视图；
+  /// searchSeqRef 单调分配 requestId；activeReqRef=0 表示无有效主搜索
+  /// （隐藏/账号库/已失效），旧回执与旧慢批一律丢弃
+  const itemsRef = useRef<SearchItem[]>([]);
+  const activeRef = useRef(0);
+  const searchSeqRef = useRef(0);
+  const activeReqRef = useRef(0);
+  const activeQueryRef = useRef("");
+  const appliedReqRef = useRef(0);
+  const partialBufferRef = useRef<SearchPartialPayload[]>([]);
+  const visibilitySeqRef = useRef(0);
   /// 条目右键菜单（次级操作）：光标位置 + 目标条目
   const [ctxMenu, setCtxMenu] = useState<{
     x: number;
@@ -112,7 +130,106 @@ function AppView() {
     if (el && !el.contains(document.activeElement)) el.focus();
   }, []);
 
+  const invalidateMainSearch = useCallback(() => {
+    searchSeqRef.current += 1;
+    activeReqRef.current = 0;
+    activeQueryRef.current = "";
+    appliedReqRef.current = 0;
+    partialBufferRef.current = [];
+  }, []);
+
+  const commitSearchView = useCallback((list: SearchItem[], nextActive = 0) => {
+    itemsRef.current = list;
+    activeRef.current = nextActive;
+    setItems(list);
+    setActive(nextActive);
+  }, []);
+
+  const applyPartialSnapshot = useCallback((snapshot: SearchItem[]) => {
+    const next = mergeSearchPartial(
+      { items: itemsRef.current, active: activeRef.current },
+      snapshot
+    );
+    if (next.items === itemsRef.current && next.active === activeRef.current) {
+      return;
+    }
+    itemsRef.current = next.items;
+    activeRef.current = next.active;
+    setItems(next.items);
+    setActive(next.active);
+  }, []);
+
+  // 主搜索发起的统一入口（#22）：带 requestId，快批落地后再按序合并已缓冲慢批。
+  // 旧回执或查询已变时丢弃，慢批事件由监听按 activeReqRef 过滤
+  const startSearchRequest = useCallback(
+    (
+      q: string,
+      opts: { recordPerf?: boolean; guardQuery?: boolean } = {}
+    ) => {
+      const reqId = ++searchSeqRef.current;
+      activeReqRef.current = reqId;
+      activeQueryRef.current = q;
+      appliedReqRef.current = 0;
+      partialBufferRef.current = [];
+      const t0 = performance.now();
+      void invoke<SearchItem[]>("search", { query: q, requestId: reqId })
+        .then((res) => {
+          const t1 = performance.now();
+          if (activeReqRef.current !== reqId) return;
+          if (opts.guardQuery && q !== queryRef.current.trim()) {
+            invalidateMainSearch();
+            return;
+          }
+          if (opts.recordPerf !== false) {
+            pendingPerfRef.current = {
+              qlen: Array.from(q).length,
+              t0,
+              t1,
+              t2: 0,
+            };
+          }
+          appliedReqRef.current = reqId;
+          commitSearchView(res, 0);
+          // 事件与回执走不同通道：快批落地前到达的同请求慢批按到达序补合并
+          const buffered = partialBufferRef.current;
+          partialBufferRef.current = [];
+          for (const part of buffered) {
+            if (part.requestId === reqId) applyPartialSnapshot(part.items);
+          }
+        })
+        .catch(() => {
+          // 后端异常时保持当前列表不变
+        });
+    },
+    [applyPartialSnapshot, commitSearchView, invalidateMainSearch]
+  );
+
+  // 可见性门控（#22）：挂载读窗口真实可见性（兼容 e2e Page.reload 后窗口
+  // 已显示但不再发 zap://shown）；shown/hidden 推进代次使在途初始化失效
   useEffect(() => {
+    const seq = ++visibilitySeqRef.current;
+    let alive = true;
+    getCurrentWindow()
+      .isVisible()
+      .then((v) => {
+        if (alive && seq === visibilitySeqRef.current) setPanelVisible(v);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 异步回调（快批/慢批）写入前同步镜像，避免连续事件间读到旧 state
+  useLayoutEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
+  useLayoutEffect(() => {
+    activeRef.current = active;
+  }, [active]);
+
+  // layout effect 同步 queryRef：输入提交后旧请求回执可立即按当前词丢弃
+  useLayoutEffect(() => {
     queryRef.current = query;
   }, [query]);
 
@@ -197,8 +314,7 @@ function AppView() {
         if (cancelled) return;
         const list = [...res];
         if (!vaultTerm) list.push(VAULT_ADD_ENTRY, VAULT_IMPORT_ENTRY);
-        setItems(list);
-        setActive(0);
+        commitSearchView(list, 0);
       } catch {
         // 忽略
       }
@@ -207,7 +323,31 @@ function AppView() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [isVault, vaultTerm]);
+  }, [isVault, vaultTerm, commitSearchView]);
+
+  // 慢源补发（#22）：仅接受当前请求；快批未落地先缓冲，已落地按快照位次合并。
+  // 旧 requestId（查询已变/隐藏/旧请求后台继续）一律丢弃；事件无新条目可忽略
+  useEffect(() => {
+    const un = listen<SearchPartialPayload>("zap://search-partial", (e) => {
+      const payload = e.payload;
+      if (!payload || typeof payload.requestId !== "number") return;
+      if (!Array.isArray(payload.items)) return;
+      if (payload.requestId !== activeReqRef.current) return;
+      // 查询提交后即便 cleanup 尚未跑（被动 effect 间隙）也丢弃旧词慢批
+      if (activeQueryRef.current !== queryRef.current.trim()) {
+        invalidateMainSearch();
+        return;
+      }
+      if (appliedReqRef.current !== payload.requestId) {
+        partialBufferRef.current.push(payload);
+        return;
+      }
+      applyPartialSnapshot(payload.items);
+    });
+    return () => {
+      un.then((f) => f());
+    };
+  }, [applyPartialSnapshot, invalidateMainSearch]);
 
   // 热键钩子启停命令归 SettingsView 持有；这里保留兜底停止（呼出重置时调用）
   const stopHkCapture = useCallback(() => {
@@ -220,6 +360,10 @@ function AppView() {
     const un = listen("zap://hidden", () => {
       setQuery("");
       setActive(0);
+      // #22：隐藏即失活主搜索（含已缓冲慢批）；可见性门控阻止隐藏期再发搜索
+      visibilitySeqRef.current += 1;
+      setPanelVisible(false);
+      invalidateMainSearch();
       // 隐藏面板 = 放弃正在等待的长耗时 cmd：递代次让在途回执作废，
       // 并同步复位 busyRef（不能只靠 setBusy 的 effect，shown 可能抢在它前面）。
       // 否则 shown 里的 `if (busyRef.current) return` 会跳过重新 search，
@@ -235,7 +379,7 @@ function AppView() {
     return () => {
       un.then((f) => f());
     };
-  }, []);
+  }, [invalidateMainSearch]);
 
   // UAC 阶段结束后由后端发事件：hold 只为守住 UAC 抢焦点那几秒，拿到授权
   // （或取消）即释放，之后下载/轮询期间面板该能正常失焦即隐（2026-11-06 修复）
@@ -256,6 +400,12 @@ function AppView() {
       console.info(
         `[zap] shown handled @ ${performance.now().toFixed(0)}ms`
       );
+      // #22：呼出即可见并触发统一搜索 effect（空查询 0ms 延迟首帧）；
+      // shownTick 兜底「可见性未变化但再次 shown」也重新拉取
+      visibilitySeqRef.current += 1;
+      setPanelVisible(true);
+      setShownTick((t) => t + 1);
+      invalidateMainSearch();
       setQuery(""); // 兜底：正常已在 zap://hidden 清空，这里不会产生可见变化
       setView({ kind: "main" });
       stopHkCapture();
@@ -276,31 +426,27 @@ function AppView() {
       setTimeout(() => inputRef.current?.focus(), 30);
       refreshDock();
       if (busyRef.current) return;
-      invoke<SearchItem[]>("search", { query: "" })
-        .then(async (res) => {
-          if (queryRef.current) return;
-          // 首帧先出列表（2026-11-04 评审 R2）：Everything 未装时 startupEntries
-          // 的端口探测最坏 3×250ms，不该扣住呼出的第一帧——先渲染再补 Dock
-          setItems(res);
-          const extra = await startupEntries();
-          if (queryRef.current) return;
-          // 入口只进常驻 Dock，不再占结果行；Everything 就绪后从 Dock 摘掉
-          setDockExtra(extra);
-          if (extra.length === 0) return;
-          kickEverythingEnsure(() => {
-            if (!queryRef.current) {
-              setDockExtra((cur) =>
-                cur.filter((x) => x.item.id !== "cmd:everything")
-              );
-            }
-          });
-        })
-        .catch(() => {});
+      if (queryRef.current) return;
+      // 首帧先出列表由搜索 effect 负责（不阻塞列表）；Everything 未装时
+      // startupEntries 的端口探测最坏 3×250ms，放到其后补 Dock 入口
+      void startupEntries().then((extra) => {
+        if (queryRef.current) return;
+        // 入口只进常驻 Dock，不再占结果行；Everything 就绪后从 Dock 摘掉
+        setDockExtra(extra);
+        if (extra.length === 0) return;
+        kickEverythingEnsure(() => {
+          if (!queryRef.current) {
+            setDockExtra((cur) =>
+              cur.filter((x) => x.item.id !== "cmd:everything")
+            );
+          }
+        });
+      });
     });
     return () => {
       unlisten.then((f) => f());
     };
-  }, [refreshDock]);
+  }, [refreshDock, invalidateMainSearch]);
 
   // ---------- 中转站 ----------
   // 视图期间 hold 住面板：拖拽自资源管理器的第一步就把焦点交给了 Explorer，
@@ -356,30 +502,33 @@ function AppView() {
 
   // 普通域搜索（账号库保护域下不生效；万能输入框识别与工具入口条目
   // 由后端 probe/entry 在 search 结果里置顶返回，前端无感知）。
-  // cancelled 守卫同账号库搜索：files 源带 250ms HTTP 超时，竞态窗口真实存在
+  // #22：可见性/保护域门控 + requestId 代次守卫；清空 query（含隐藏）或变更时
+  // cleanup 立即失效旧请求与慢批，旧回执不得覆盖新词
   useEffect(() => {
-    if (isVault) return;
+    if (isVault || !panelVisible) return;
     let cancelled = false;
-    const timer = setTimeout(async () => {
-      try {
-        // #21：t0 在防抖之后——P95 口径不含 80ms 防抖，只测请求与渲染
-        const q = query.trim();
-        const t0 = performance.now();
-        const res = await invoke<SearchItem[]>("search", { query: q });
-        const t1 = performance.now();
-        if (cancelled) return;
-        pendingPerfRef.current = { qlen: Array.from(q).length, t0, t1, t2: 0 };
-        setItems(res);
-        setActive(0);
-      } catch {
-        // 后端异常时保持当前列表不变
-      }
-    }, 80);
+    const q = query.trim();
+    // 呼出/切回主视图的空查询首帧不等防抖；键入查询仍 80ms（P95 口径不含）
+    const delay = q === "" ? 0 : 80;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      // Everything 安装占位期间不覆盖占位行（与旧 shown 显式搜索守卫一致）
+      if (q === "" && busyRef.current) return;
+      startSearchRequest(q, { recordPerf: true, guardQuery: true });
+    }, delay);
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      invalidateMainSearch();
     };
-  }, [query, isVault]);
+  }, [
+    query,
+    isVault,
+    panelVisible,
+    shownTick,
+    startSearchRequest,
+    invalidateMainSearch,
+  ]);
 
   // 结果 DOM commit：layout effect 在 React 提交后同步跑，与 e2e「末键后首个
   // commit」口径一致；dev-only 控制台输出，不上送、不改生产行为
@@ -511,18 +660,12 @@ function AppView() {
   // feedback/closeDetail/openDetail/openDeleteConfirm/copyField/pinCurrent/
   // deleteCurrent/editCurrent 同批抽离（vault.xxx），域内反馈统一 toast
 
-  /// 固定后的列表重拉（clipPin 与图片预览面板共用）：按当前词重拉，
-  /// 重拉期间词已变则丢弃（交还给搜索 effect）
+  /// 固定后的列表重拉（clipPin 与图片预览面板共用）：按当前词发起新请求，
+  /// 旧请求与旧慢批随代次失效；重拉期间词已变则丢弃（交还给搜索 effect）
   const repullClips = useCallback(() => {
     const q = queryRef.current.trim();
-    invoke<SearchItem[]>("search", { query: q })
-      .then((res) => {
-        if (q !== queryRef.current.trim()) return;
-        setItems(res);
-        setActive(0);
-      })
-      .catch(() => {});
-  }, []);
+    startSearchRequest(q, { recordPerf: false, guardQuery: true });
+  }, [startSearchRequest]);
 
   /// 剪贴板固定/取消固定（文本与图片条目共用）：行号统一取自 target（clipRowId，
   /// 两 kind 线协议同构）。固定项置顶/取消复位靠重拉，且图片条目必须走

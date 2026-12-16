@@ -49,6 +49,13 @@ pub trait Plugin: Send + Sync {
     fn needs_conn(&self) -> bool {
         false
     }
+    /// 搜索源预算（毫秒，#22）：超过预算先按空结果返回快批，源在后台继续，
+    /// 完成后经 `zap://search-partial` 补发。仅对非 needs_conn 源生效——
+    /// needs_conn 源（apps/clipboard）在快批内联执行，保证首屏立即出。
+    /// 默认 50ms；慢源按 #21 基线单独覆写（files 150 / winsys 80）
+    fn budget_ms(&self) -> u64 {
+        50
+    }
     /// 可开关插件的清单；核心源不可关，默认 None
     fn meta(&self) -> Option<PluginMeta> {
         None

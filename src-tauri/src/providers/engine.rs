@@ -4,12 +4,33 @@
 
 use rusqlite::Connection;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use super::*;
 
 // 各域 facade 的实现体（impl SearchEngine 分文件，零逻辑变化）
 mod facade;
+
+/// 搜索池固定线程数（#22）：替代每击键为每个非 needs_conn 源新建线程，
+/// 常驻 Worker 取任务执行；4 路足以让 files/winsys 等慢源与快源并行，
+/// 又不会因击键连发把线程数放大到"击键数×源数"
+const SEARCH_POOL_WORKERS: usize = 4;
+
+/// 慢批事件负载（`zap://search-partial`）：携带触发补发的源 id 与
+/// "截至目前按注册序合并后的完整有序快照"。前端按 requestId 丢弃过期事件，
+/// 再按快照位次插入新条目——已有条目相对顺序不变、不重复。
+/// 只含 SearchItem，不改变其线协议字段
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchPartial {
+    pub request_id: u64,
+    pub source: String,
+    pub items: Vec<SearchItem>,
+}
+
+type EmitFn = Arc<dyn Fn(SearchPartial) + Send + Sync>;
 
 /// 工具 Dock 的一条入口：条目本体 + 供细条渲染的短名与入口词。
 /// 短名取 PluginMeta.title（如「中转站」，比条目标题「打开中转站」更合细条），
@@ -24,7 +45,7 @@ pub struct ToolEntry {
 
 pub struct SearchEngine {
     /// 共享连接：剪贴板历史 / vault / appconfig 共用（WAL 下与监听线程的写连接并存）。
-    /// 访问一律走 conn() 出口（run_parallel 按需传 &Mutex 除外）
+    /// 访问一律走 conn() 出口（run_sources 按需传 &Mutex 除外）
     clip: Mutex<Connection>,
     /// 应用源具体句柄：呼出时 refresh_if_stale 要走具体类型，不经过 trait 对象；
     /// 同一 Arc 也注册在 plugins 里，搜索时与其他源一视同仁
@@ -35,6 +56,11 @@ pub struct SearchEngine {
     shortcuts: std::sync::Arc<shortcuts::ShortcutsPlugin>,
     /// 插件注册表：搜索贡献 + 剪贴板识别；顺序即结果顺序，勿随意调整
     plugins: Vec<std::sync::Arc<dyn plugin::Plugin>>,
+    /// 固定搜索线程池：非 needs_conn 源统一投递，避免每击键创建线程
+    pool: SearchPool,
+    /// 按插件槽位对齐的 in-flight 占用标记：上一请求的慢源仍在后台时，
+    /// 新请求直接跳过该源（快批立即返回），旧慢批携旧 requestId 到达后被前端丢弃
+    in_flight: Vec<Arc<AtomicBool>>,
 }
 
 impl SearchEngine {
@@ -100,12 +126,18 @@ impl SearchEngine {
                 "插件入口词冲突（同一词被多个插件声明，命中会双出条目）：{conflicts:?}"
             );
         }
+        let pool = SearchPool::new(SEARCH_POOL_WORKERS);
+        let in_flight = (0..plugins.len())
+            .map(|_| Arc::new(AtomicBool::new(false)))
+            .collect();
         Self {
             clip: Mutex::new(conn),
             apps,
             recents,
             shortcuts,
             plugins,
+            pool,
+            in_flight,
         }
     }
 
@@ -115,15 +147,29 @@ impl SearchEngine {
         self.clip.lock().expect("clip db poisoned")
     }
 
+    /// 兼容旧前端（无 requestId）：收齐所有已调度源后返回，不拆快慢批、不发事件
     pub fn search(&self, query: &str) -> Vec<SearchItem> {
-        let started = std::time::Instant::now();
+        self.run_search(query, None)
+    }
+
+    /// 流式搜索（#22）：按源预算在 join 段超时降级，快批立即返回；
+    /// 超时源后台继续，完成后经 emit 补发完整有序快照（`zap://search-partial`）
+    pub fn search_streaming<F>(&self, query: &str, request_id: u64, emit: F) -> Vec<SearchItem>
+    where
+        F: Fn(SearchPartial) + Send + Sync + 'static,
+    {
+        self.run_search(query, Some((request_id, Arc::new(emit) as EmitFn)))
+    }
+
+    fn run_search(&self, query: &str, stream: Option<(u64, EmitFn)>) -> Vec<SearchItem> {
+        let started = Instant::now();
         let q = query.trim();
         if q.is_empty() {
             // 呼出路径同样在共享连接锁内组装，锁等待/持有一并计时（#21）
-            let lock_at = std::time::Instant::now();
+            let lock_at = Instant::now();
             let conn = self.conn();
             let clip_wait_ms = ms(lock_at.elapsed());
-            let hold_at = std::time::Instant::now();
+            let hold_at = Instant::now();
             let mut items = assemble_opening(&self.plugins, &conn);
             // 空面板即启动台：最近剪贴板之后附最常用应用（frecency，仅真实
             // 启动过的），呼出 → Enter 即启动，不必先打字
@@ -146,26 +192,43 @@ impl SearchEngine {
         // 命中条目置顶于常规结果之前。probe/detect 产出的 json/tool/port/info
         // 是内容动作行，必须留在列表；插件入口只来自 fallback_entry()，经
         // tool_entries 命令供给常驻 Dock，绝不按 kind 从结果里拆分
-        let probe_at = std::time::Instant::now();
-        let mut items = probe_all(&self.plugins, q);
+        let probe_at = Instant::now();
+        let probe_items = probe_all(&self.plugins, q);
         let probe_ms = ms(probe_at.elapsed());
-        let (parallel, sources, join_ms) = run_parallel(&self.plugins, q, &self.clip);
-        items.extend(parallel);
+        let (request_id, emit) = match stream {
+            Some((id, f)) => (id, Some(f)),
+            None => (0, None),
+        };
+        let outcome = run_sources(
+            &self.plugins,
+            q,
+            &self.clip,
+            &self.pool,
+            &self.in_flight,
+            RequestOptions {
+                request_id,
+                emit,
+                probe_items,
+            },
+        );
+        let items = outcome.items;
         let total_ms = ms(started.elapsed());
-        let detail: Vec<(&str, f64)> = sources.iter().map(|s| (s.id, s.run_ms)).collect();
+        let detail: Vec<(&str, f64)> = outcome.sources.iter().map(|s| (s.id, s.run_ms)).collect();
         // 采样未命中时不格式化（明细 Vec 仍有一次几十纳秒的小分配，#21）
         diag::log_search_perf(&diag::SearchPerf {
             req: diag::next_req(),
             qlen: q.chars().count(),
             total_ms,
             probe_ms,
-            join_ms,
-            clip_wait_ms: sources
+            join_ms: outcome.join_ms,
+            clip_wait_ms: outcome
+                .sources
                 .iter()
                 .filter(|s| s.needs_conn)
                 .map(|s| s.wait_ms)
                 .sum(),
-            clip_hold_ms: sources
+            clip_hold_ms: outcome
+                .sources
                 .iter()
                 .filter(|s| s.needs_conn)
                 .map(|s| s.run_ms)
@@ -344,86 +407,365 @@ fn ms(d: std::time::Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-/// 插件并行执行：总延迟从"串行求和"变"最慢一路"（files 的 HTTP 超时 250ms 与
-/// winsys 的窗口枚举不再逐个叠加在每次击键上）。输出按注册序回槽，展示顺序与
-/// 串行版完全一致。needs_conn 的插件留在当前线程——rusqlite Connection 非 Sync
-/// 不能跨线程；其余各占一个 scoped 线程。注意（2026-11-04 复核更正）：Cargo.toml
-/// panic=abort 是有意取舍（防数据损坏优于局部容错）——abort 下线程 panic 即整个
-/// 进程退出，下面的 join 兜底只在非 abort 构建里成立，勿把这里当 panic 隔离边界。
-/// 2026-11-09 P3.4 收口：needs_conn 仅 2 个插件、锁在循环内逐个加放、watcher
-/// 独立连接不抢锁、打分池上限 300 行——锁外打分收益不足已关闭，
-/// 决策记录见 docs/design-search-hotpath.md，勿再据此立项。
-fn run_parallel(
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// 固定搜索线程池：SearchEngine 装配期创建，Worker 常驻取任务。
+/// 池随引擎 Drop（Sender 释放 → Worker recv 返回 Err 退出）。
+struct SearchPool {
+    tx: mpsc::Sender<Job>,
+}
+
+impl SearchPool {
+    fn new(workers: usize) -> Self {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..workers {
+            let rx = Arc::clone(&rx);
+            std::thread::Builder::new()
+                .name(format!("zap-search-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = rx.lock().expect("search pool poisoned");
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .expect("spawn search worker");
+        }
+        Self { tx }
+    }
+
+    fn submit(&self, job: Job) -> Result<(), Job> {
+        self.tx.send(job).map_err(|err| err.0)
+    }
+}
+
+/// in-flight 占用守卫：源后台任务结束（含提前返回/panic 展开）时自动复位
+struct InFlightGuard(Arc<AtomicBool>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn try_acquire(flag: &Arc<AtomicBool>) -> Option<InFlightGuard> {
+    flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| InFlightGuard(Arc::clone(flag)))
+}
+
+/// 单源执行结果：deadline/completed_at 用于判定"是否在预算内完成"
+#[derive(Clone)]
+struct SourceResult {
+    items: Vec<SearchItem>,
+    run_ms: f64,
+    wait_ms: f64,
+    needs_conn: bool,
+    completed_at: Instant,
+    deadline: Option<Instant>,
+    budget_ms: u64,
+}
+
+enum Slot {
+    /// 未调度（停用 / 上一请求占用中跳过 / 投递失败）
+    Skipped,
+    Pending {
+        deadline: Option<Instant>,
+        budget_ms: u64,
+    },
+    Done(SourceResult),
+}
+
+struct RequestState {
+    slots: Vec<Slot>,
+    /// 已落入快批的槽位（快批返回后完成的槽位走慢批补发）
+    included: Vec<bool>,
+    fast_sent: bool,
+}
+
+struct RequestShared {
+    request_id: u64,
+    state: Mutex<RequestState>,
+    cv: Condvar,
+    probe_items: Vec<SearchItem>,
+    emit: Option<EmitFn>,
+}
+
+impl RequestShared {
+    /// 按注册序拼装快照：probe 置顶 + 各槽位 Done 条目。
+    /// only_fast=true 只取快批已收录槽位；false 取全部已到达槽位（慢批补发）
+    fn snapshot(&self, st: &RequestState, only_fast: bool) -> Vec<SearchItem> {
+        let mut items = self.probe_items.clone();
+        for (i, slot) in st.slots.iter().enumerate() {
+            if let Slot::Done(done) = slot
+                && (!only_fast || st.included[i])
+            {
+                items.extend(done.items.iter().cloned());
+            }
+        }
+        items
+    }
+}
+
+struct RequestOptions {
+    request_id: u64,
+    emit: Option<EmitFn>,
+    probe_items: Vec<SearchItem>,
+}
+
+struct RunOutcome {
+    items: Vec<SearchItem>,
+    sources: Vec<SourceTiming>,
+    join_ms: f64,
+}
+
+fn log_slow_source(request_id: u64, source: &str, run_ms: f64, items: usize, late_ms: f64) {
+    diag::log_stage(
+        "search_slow",
+        run_ms,
+        &[
+            ("req", request_id.to_string()),
+            ("source", source.to_string()),
+            ("items", items.to_string()),
+            ("late_ms", format!("{late_ms:.2}")),
+        ],
+    );
+}
+
+/// 插件并行编排（#22）：固定线程池 + 分源预算 + in-flight 隔离。
+/// - 非 needs_conn 源投递固定池，各带自身预算 deadline；同源上一请求仍在
+///   后台时本次直接跳过（不排队不等待），保证慢源不阻塞后续击键
+/// - needs_conn 源（apps/clipboard）在当前线程短暂持锁顺序执行，首屏必出
+/// - 快批：等待到"所有已调度源完成 **或** 各自预算到期"；只收录预算内
+///   完成的槽位，输出严格按注册序（probe 置顶）
+/// - 慢批：超时/迟到的源在后台继续，完成后 emit 完整有序快照（含 probe
+///   与已收录快批条目，按注册序），带 request_id；空结果不发事件
+/// - legacy（emit=None）：不设 deadline，收齐所有已调度源后返回
+fn run_sources(
     plugins: &[std::sync::Arc<dyn plugin::Plugin>],
     q: &str,
     clip: &Mutex<Connection>,
-) -> (Vec<SearchItem>, Vec<SourceTiming>, f64) {
-    let mut slots: Vec<Option<Vec<SearchItem>>> = (0..plugins.len()).map(|_| None).collect();
-    // (注册序, 计时)：并行程按完成顺序回收，最后按注册序排序保证日志稳定
-    let mut timings: Vec<(usize, SourceTiming)> = Vec::new();
-    let join_ms = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (i, p) in plugins.iter().enumerate() {
-            if plugin_off(p.as_ref()) || p.needs_conn() {
-                continue;
-            }
-            let id = p.id();
-            handles.push((
-                i,
-                id,
-                scope.spawn(move || {
-                    let at = std::time::Instant::now();
-                    let items = p.search(q, None);
-                    (items, ms(at.elapsed()))
-                }),
-            ));
+    pool: &SearchPool,
+    in_flight: &[Arc<AtomicBool>],
+    options: RequestOptions,
+) -> RunOutcome {
+    debug_assert_eq!(in_flight.len(), plugins.len());
+    let streaming = options.emit.is_some();
+    let request_id = options.request_id;
+    let plugin_ids: Vec<&'static str> = plugins.iter().map(|p| p.id()).collect();
+    let shared = Arc::new(RequestShared {
+        request_id,
+        state: Mutex::new(RequestState {
+            slots: (0..plugins.len()).map(|_| Slot::Skipped).collect(),
+            included: vec![false; plugins.len()],
+            fast_sent: false,
+        }),
+        cv: Condvar::new(),
+        probe_items: options.probe_items,
+        emit: options.emit,
+    });
+    let q_shared = Arc::<str>::from(q);
+    for (i, p) in plugins.iter().enumerate() {
+        if plugin_off(p.as_ref()) || p.needs_conn() {
+            continue;
         }
-        for (i, p) in plugins.iter().enumerate() {
-            if plugin_off(p.as_ref()) || !p.needs_conn() {
-                continue;
-            }
-            let id = p.id();
-            // clip 锁只在真正查库的插件上短暂持有：其余源的 HTTP/窗口枚举
-            // 已并行到各自线程，不会拖住共用这把锁的 vault 与设置操作。
-            // lock 等待与持有时长分开记——前者反映排队，后者才是拖住别人的部分
-            let wait_at = std::time::Instant::now();
-            let conn = clip.lock().expect("clip db poisoned");
-            let wait_ms = ms(wait_at.elapsed());
-            let run_at = std::time::Instant::now();
-            slots[i] = Some(p.search(q, Some(&conn)));
+        let Some(guard) = try_acquire(&in_flight[i]) else {
+            continue;
+        };
+        let budget_ms = p.budget_ms();
+        let deadline = streaming.then(|| Instant::now() + Duration::from_millis(budget_ms));
+        {
+            let mut st = shared.state.lock().expect("search state poisoned");
+            st.slots[i] = Slot::Pending {
+                deadline,
+                budget_ms,
+            };
+        }
+        let shared_job = Arc::clone(&shared);
+        let plugin = Arc::clone(p);
+        let query = Arc::clone(&q_shared);
+        let id = p.id();
+        let job: Job = Box::new(move || {
+            let run_at = Instant::now();
+            let items = plugin.search(query.as_ref(), None);
             let run_ms = ms(run_at.elapsed());
-            timings.push((
-                i,
-                SourceTiming {
-                    id,
-                    run_ms,
-                    wait_ms,
-                    needs_conn: true,
-                },
-            ));
+            let completed_at = Instant::now();
+            drop(guard);
+            let item_count = items.len();
+            let done = SourceResult {
+                items,
+                run_ms,
+                wait_ms: 0.0,
+                needs_conn: false,
+                completed_at,
+                deadline,
+                budget_ms,
+            };
+            let emit_snapshot = {
+                let mut st = shared_job.state.lock().expect("search state poisoned");
+                st.slots[i] = Slot::Done(done);
+                shared_job.cv.notify_all();
+                if st.fast_sent && !st.included[i] && item_count > 0 {
+                    Some(shared_job.snapshot(&st, false))
+                } else {
+                    None
+                }
+            };
+            if let Some(snapshot) = emit_snapshot
+                && let Some(emit) = &shared_job.emit
+            {
+                let late_ms = deadline
+                    .map(|d| ms(completed_at.saturating_duration_since(d)))
+                    .unwrap_or(0.0);
+                emit(SearchPartial {
+                    request_id: shared_job.request_id,
+                    source: id.to_string(),
+                    items: snapshot,
+                });
+                log_slow_source(shared_job.request_id, id, run_ms, item_count, late_ms);
+            }
+        });
+        if let Err(dropped_job) = pool.submit(job) {
+            drop(dropped_job);
+            let mut st = shared.state.lock().expect("search state poisoned");
+            st.slots[i] = Slot::Skipped;
         }
-        let join_at = std::time::Instant::now();
-        for (i, id, h) in handles {
-            let (items, run_ms) = h.join().unwrap_or_default();
-            slots[i] = Some(items);
-            timings.push((
-                i,
-                SourceTiming {
-                    id,
-                    run_ms,
+    }
+    // needs_conn 源留在当前线程（rusqlite Connection 非 Sync）；非 conn 源已
+    // 投递，两侧并行。锁等待与持有时长分开记（#21）
+    for (i, p) in plugins.iter().enumerate() {
+        if plugin_off(p.as_ref()) || !p.needs_conn() {
+            continue;
+        }
+        let wait_at = Instant::now();
+        let conn = clip.lock().expect("clip db poisoned");
+        let wait_ms = ms(wait_at.elapsed());
+        let run_at = Instant::now();
+        let items = p.search(q, Some(&conn));
+        let run_ms = ms(run_at.elapsed());
+        let completed_at = Instant::now();
+        drop(conn);
+        let done = SourceResult {
+            items,
+            run_ms,
+            wait_ms,
+            needs_conn: true,
+            completed_at,
+            deadline: None,
+            budget_ms: 0,
+        };
+        let mut st = shared.state.lock().expect("search state poisoned");
+        st.slots[i] = Slot::Done(done);
+    }
+    let join_at = Instant::now();
+    let mut st = shared.state.lock().expect("search state poisoned");
+    loop {
+        let now = Instant::now();
+        let mut next_deadline: Option<Instant> = None;
+        let mut wait_any = false;
+        for slot in &st.slots {
+            if let Slot::Pending { deadline, .. } = slot {
+                match deadline {
+                    None => wait_any = true,
+                    Some(d) if now < *d => {
+                        wait_any = true;
+                        next_deadline = Some(next_deadline.map_or(*d, |cur| cur.min(*d)));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if !wait_any {
+            break;
+        }
+        match next_deadline {
+            Some(d) => {
+                let dur = d.saturating_duration_since(now);
+                let (guard, _) = shared
+                    .cv
+                    .wait_timeout(st, dur)
+                    .expect("search state poisoned");
+                st = guard;
+            }
+            None => {
+                st = shared.cv.wait(st).expect("search state poisoned");
+            }
+        }
+    }
+    let join_ms = ms(join_at.elapsed());
+    let mut included = vec![false; plugins.len()];
+    let mut timings: Vec<SourceTiming> = Vec::new();
+    let mut late: Vec<(&'static str, f64, usize, f64)> = Vec::new();
+    for (i, slot) in st.slots.iter().enumerate() {
+        match slot {
+            Slot::Skipped => {}
+            Slot::Pending { budget_ms, .. } => {
+                // 仅流式会带着未完成槽位走到这里（legacy 等到全部完成）：按预算记超时降级
+                timings.push(SourceTiming {
+                    id: plugin_ids[i],
+                    run_ms: *budget_ms as f64,
                     wait_ms: 0.0,
                     needs_conn: false,
-                },
-            ));
+                });
+            }
+            Slot::Done(done) => {
+                let on_time = !streaming || done.deadline.is_none_or(|d| done.completed_at <= d);
+                if on_time {
+                    included[i] = true;
+                    timings.push(SourceTiming {
+                        id: plugin_ids[i],
+                        run_ms: done.run_ms,
+                        wait_ms: done.wait_ms,
+                        needs_conn: done.needs_conn,
+                    });
+                } else {
+                    timings.push(SourceTiming {
+                        id: plugin_ids[i],
+                        run_ms: done.budget_ms as f64,
+                        wait_ms: 0.0,
+                        needs_conn: false,
+                    });
+                    if streaming && !done.items.is_empty() {
+                        let late_ms = done
+                            .deadline
+                            .map(|d| ms(done.completed_at.saturating_duration_since(d)))
+                            .unwrap_or(0.0);
+                        late.push((plugin_ids[i], done.run_ms, done.items.len(), late_ms));
+                    }
+                }
+            }
         }
-        ms(join_at.elapsed())
-    });
-    timings.sort_by_key(|(i, _)| *i);
-    (
-        slots.into_iter().flatten().flatten().collect(),
-        timings.into_iter().map(|(_, t)| t).collect(),
+    }
+    st.included = included;
+    let items = shared.snapshot(&st, true);
+    let late_snapshot = if late.is_empty() {
+        Vec::new()
+    } else {
+        shared.snapshot(&st, false)
+    };
+    st.fast_sent = true;
+    drop(st);
+    if let Some(emit) = &shared.emit {
+        for (id, run_ms, item_count, late_ms) in late {
+            emit(SearchPartial {
+                request_id,
+                source: id.to_string(),
+                items: late_snapshot.clone(),
+            });
+            log_slow_source(request_id, id, run_ms, item_count, late_ms);
+        }
+    }
+    RunOutcome {
+        items,
+        sources: timings,
         join_ms,
-    )
+    }
 }
 
 /// 设置页插件状态
@@ -748,37 +1090,174 @@ mod plugin_tests {
         }
     }
 
+    fn test_item(id: impl Into<String>) -> SearchItem {
+        SearchItem {
+            id: id.into(),
+            title: String::new(),
+            subtitle: String::new(),
+            kind: "info".into(),
+            target: String::new(),
+            icon: None,
+            icon_key: None,
+            pinned: false,
+            score: 0.0,
+        }
+    }
+
+    /// 可开闸释放的等待门：测试可控慢源都不靠长睡眠卡时序
+    struct Gate {
+        open: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                open: Mutex::new(false),
+                cv: Condvar::new(),
+            })
+        }
+        fn wait(&self) {
+            let mut open = self.open.lock().expect("gate poisoned");
+            while !*open {
+                open = self.cv.wait(open).expect("gate poisoned");
+            }
+        }
+        fn release(&self) {
+            *self.open.lock().expect("gate poisoned") = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// 可配预算/延迟/闸门的测试源
+    struct BudgetPlugin {
+        name: &'static str,
+        budget_ms: u64,
+        delay_ms: u64,
+        gate: Option<Arc<Gate>>,
+        emit_item: bool,
+    }
+
+    impl plugin::Plugin for BudgetPlugin {
+        fn id(&self) -> &'static str {
+            self.name
+        }
+        fn budget_ms(&self) -> u64 {
+            self.budget_ms
+        }
+        fn search(&self, _q: &str, _c: Option<&Connection>) -> Vec<SearchItem> {
+            if let Some(gate) = &self.gate {
+                gate.wait();
+            }
+            if self.delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(self.delay_ms));
+            }
+            if self.emit_item {
+                vec![test_item(format!("{}:item", self.name))]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    /// 编排测试台：固定池 + 共享 in_flight + 事件收集通道
+    struct Harness {
+        plugins: Vec<std::sync::Arc<dyn plugin::Plugin>>,
+        clip: Mutex<Connection>,
+        pool: SearchPool,
+        in_flight: Vec<std::sync::Arc<AtomicBool>>,
+        tx: mpsc::Sender<SearchPartial>,
+        rx: mpsc::Receiver<SearchPartial>,
+    }
+
+    impl Harness {
+        fn new(plugins: Vec<std::sync::Arc<dyn plugin::Plugin>>) -> Self {
+            let (tx, rx) = mpsc::channel();
+            let in_flight = (0..plugins.len())
+                .map(|_| std::sync::Arc::new(AtomicBool::new(false)))
+                .collect();
+            Self {
+                plugins,
+                clip: Mutex::new(mem_conn()),
+                pool: SearchPool::new(super::SEARCH_POOL_WORKERS),
+                in_flight,
+                tx,
+                rx,
+            }
+        }
+
+        fn run(&self, q: &str, request_id: u64, streaming: bool) -> RunOutcome {
+            self.run_probe(q, request_id, streaming, Vec::new())
+        }
+
+        fn run_probe(
+            &self,
+            q: &str,
+            request_id: u64,
+            streaming: bool,
+            probe_items: Vec<SearchItem>,
+        ) -> RunOutcome {
+            let tx = self.tx.clone();
+            let emit = streaming.then(|| {
+                Arc::new(move |p: SearchPartial| {
+                    let _ = tx.send(p);
+                }) as EmitFn
+            });
+            super::run_sources(
+                &self.plugins,
+                q,
+                &self.clip,
+                &self.pool,
+                &self.in_flight,
+                RequestOptions {
+                    request_id,
+                    emit,
+                    probe_items,
+                },
+            )
+        }
+
+        fn recv_partial(&self, timeout_ms: u64) -> SearchPartial {
+            self.rx
+                .recv_timeout(Duration::from_millis(timeout_ms))
+                .expect("应收到慢批事件")
+        }
+    }
+
+    fn ids(items: &[SearchItem]) -> Vec<&str> {
+        items.iter().map(|i| i.id.as_str()).collect()
+    }
+
     #[test]
     fn 并行插件执行保持注册顺序且真并行() {
-        let conn = Mutex::new(mem_conn());
         // 普通/需连接/普通交错注册；两个会合探针只有真并行才能一起过门
-        let gate = std::sync::Arc::new((Mutex::new(0u8), std::sync::Condvar::new()));
-        let met_a = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let met_b = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new(0u8), Condvar::new()));
+        let met_a = Arc::new(AtomicBool::new(false));
+        let met_b = Arc::new(AtomicBool::new(false));
         let plugins: Vec<std::sync::Arc<dyn plugin::Plugin>> = vec![
-            std::sync::Arc::new(TagPlugin {
+            Arc::new(TagPlugin {
                 tag: "a",
                 gate: std::sync::Arc::clone(&gate),
                 met: std::sync::Arc::clone(&met_a),
             }),
-            std::sync::Arc::new(ConnTagPlugin { tag: "conn" }),
-            std::sync::Arc::new(TagPlugin {
+            Arc::new(ConnTagPlugin { tag: "conn" }),
+            Arc::new(TagPlugin {
                 tag: "b",
                 gate: std::sync::Arc::clone(&gate),
                 met: std::sync::Arc::clone(&met_b),
             }),
         ];
-        let (items, timings, _join_ms) = super::run_parallel(&plugins, "x", &conn);
-        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        let harness = Harness::new(plugins);
+        let outcome = harness.run("x", 0, false);
+        let got = ids(&outcome.items);
         assert_eq!(
-            ids,
+            got,
             vec!["tag:a", "tag:conn", "tag:b"],
             "并行执行输出应保持注册顺序"
         );
-        assert_eq!(timings.len(), 3, "每个启用的源都应有一条计时");
+        assert_eq!(outcome.sources.len(), 3, "每个启用的源都应有一条计时");
         assert!(
-            met_a.load(std::sync::atomic::Ordering::Relaxed)
-                && met_b.load(std::sync::atomic::Ordering::Relaxed),
+            met_a.load(Ordering::Relaxed) && met_b.load(Ordering::Relaxed),
             "两个探针应在会合门上相遇（超时 = 被串行执行）"
         );
     }
@@ -798,29 +1277,230 @@ mod plugin_tests {
                 self.needs_conn
             }
             fn search(&self, _q: &str, _c: Option<&Connection>) -> Vec<SearchItem> {
-                std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+                std::thread::sleep(Duration::from_millis(self.delay_ms));
                 Vec::new()
             }
         }
-        let conn = Mutex::new(mem_conn());
         let plugins: Vec<std::sync::Arc<dyn plugin::Plugin>> = vec![
-            std::sync::Arc::new(SlowPlugin {
+            Arc::new(SlowPlugin {
                 name: "plain",
                 delay_ms: 0,
                 needs_conn: false,
             }),
-            std::sync::Arc::new(SlowPlugin {
+            Arc::new(SlowPlugin {
                 name: "db",
                 delay_ms: 5,
                 needs_conn: true,
             }),
         ];
-        let (items, timings, join_ms) = super::run_parallel(&plugins, "x", &conn);
-        assert!(items.is_empty());
-        let ids: Vec<&str> = timings.iter().map(|t| t.id).collect();
-        assert_eq!(ids, vec!["plain", "db"], "计时按注册序，不按完成顺序");
-        let db = timings.iter().find(|t| t.id == "db").unwrap();
+        let harness = Harness::new(plugins);
+        let outcome = harness.run("x", 0, false);
+        assert!(outcome.items.is_empty());
+        let got: Vec<&str> = outcome.sources.iter().map(|t| t.id).collect();
+        assert_eq!(got, vec!["plain", "db"], "计时按注册序，不按完成顺序");
+        let db = outcome.sources.iter().find(|t| t.id == "db").unwrap();
         assert!(db.run_ms >= 4.0, "5ms 延迟应被记到 run_ms：{db:?}");
-        assert!(db.wait_ms >= 0.0 && join_ms >= 0.0);
+        assert!(db.wait_ms >= 0.0 && outcome.join_ms >= 0.0);
+    }
+
+    #[test]
+    fn 分源预算与基线一致() {
+        use crate::providers::plugin::Plugin as _;
+        use crate::providers::{files::FilesPlugin, web::WebPlugin, winsys::WinsysPlugin};
+        assert_eq!(FilesPlugin.budget_ms(), 150, "files 预算 150ms");
+        assert_eq!(WinsysPlugin.budget_ms(), 80, "winsys 预算 80ms");
+        assert_eq!(WebPlugin.budget_ms(), 50, "其余慢源默认预算 50ms");
+    }
+
+    #[test]
+    fn 超时源快批降级且后台补发有序快照() {
+        let harness = Harness::new(vec![
+            Arc::new(BudgetPlugin {
+                name: "slow",
+                budget_ms: 25,
+                delay_ms: 400,
+                gate: None,
+                emit_item: true,
+            }),
+            Arc::new(BudgetPlugin {
+                name: "fast",
+                budget_ms: 50,
+                delay_ms: 0,
+                gate: None,
+                emit_item: true,
+            }),
+        ]);
+        let started = Instant::now();
+        let outcome = harness.run_probe("x", 42, true, vec![test_item("probe:q")]);
+        let elapsed_ms = ms(started.elapsed());
+        assert_eq!(
+            ids(&outcome.items),
+            vec!["probe:q", "fast:item"],
+            "快批只含预算内源，probe 置顶"
+        );
+        assert!(
+            elapsed_ms < 300.0,
+            "慢源 400ms 不应阻塞快批（预算 25ms）：{elapsed_ms}ms"
+        );
+        let slow = outcome.sources.iter().find(|s| s.id == "slow").unwrap();
+        assert_eq!(slow.run_ms, 25.0, "超时源按预算记耗时");
+        let partial = harness.recv_partial(2000);
+        assert_eq!(partial.request_id, 42);
+        assert_eq!(partial.source, "slow");
+        assert_eq!(
+            ids(&partial.items),
+            vec!["probe:q", "slow:item", "fast:item"],
+            "慢批补发完整快照按注册序合并"
+        );
+    }
+
+    #[test]
+    fn 慢批乱序到达时快照始终按注册序() {
+        let gate_a = Gate::new();
+        let gate_b = Gate::new();
+        let harness = Harness::new(vec![
+            Arc::new(BudgetPlugin {
+                name: "slow_a",
+                budget_ms: 25,
+                delay_ms: 0,
+                gate: Some(Arc::clone(&gate_a)),
+                emit_item: true,
+            }),
+            Arc::new(BudgetPlugin {
+                name: "fast",
+                budget_ms: 50,
+                delay_ms: 0,
+                gate: None,
+                emit_item: true,
+            }),
+            Arc::new(BudgetPlugin {
+                name: "slow_b",
+                budget_ms: 25,
+                delay_ms: 0,
+                gate: Some(Arc::clone(&gate_b)),
+                emit_item: true,
+            }),
+        ]);
+        let outcome = harness.run("x", 7, true);
+        assert_eq!(ids(&outcome.items), vec!["fast:item"]);
+        // 后注册的 b 先到：只插到自己的源位次（fast 之后）
+        gate_b.release();
+        let first = harness.recv_partial(2000);
+        assert_eq!(first.request_id, 7);
+        assert_eq!(first.source, "slow_b");
+        assert_eq!(ids(&first.items), vec!["fast:item", "slow_b:item"]);
+        // 先注册的 a 后到：快照仍按注册序（a 在 fast 之前）
+        gate_a.release();
+        let second = harness.recv_partial(2000);
+        assert_eq!(second.source, "slow_a");
+        assert_eq!(
+            ids(&second.items),
+            vec!["slow_a:item", "fast:item", "slow_b:item"]
+        );
+        assert!(harness.rx.try_recv().is_err(), "不应有额外重复事件");
+    }
+
+    #[test]
+    fn 源占用期间下一请求跳过且旧慢批带旧请求号() {
+        let gate = Gate::new();
+        let harness = Harness::new(vec![Arc::new(BudgetPlugin {
+            name: "slow",
+            budget_ms: 80,
+            delay_ms: 0,
+            gate: Some(Arc::clone(&gate)),
+            emit_item: true,
+        })]);
+        let first = harness.run("x", 1, true);
+        assert!(first.items.is_empty());
+        assert_eq!(first.sources.len(), 1);
+        assert_eq!(first.sources[0].run_ms, 80.0, "首请求按预算超时");
+        // 慢源仍被首请求占用：第二请求立刻跳过该源，不排队不等待预算
+        let second = harness.run("x", 2, true);
+        assert!(second.items.is_empty());
+        assert!(
+            second.sources.is_empty(),
+            "占用中的源应跳过，快批不等待其预算"
+        );
+        gate.release();
+        let partial = harness.recv_partial(2000);
+        assert_eq!(partial.request_id, 1, "后台补发属于首请求");
+        assert_eq!(ids(&partial.items), vec!["slow:item"]);
+        assert!(
+            harness.rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "新请求不应收到旧请求的慢批"
+        );
+    }
+
+    #[test]
+    fn 旧接口收齐所有源不丢超预算结果() {
+        let harness = Harness::new(vec![
+            Arc::new(BudgetPlugin {
+                name: "slow",
+                budget_ms: 20,
+                delay_ms: 100,
+                gate: None,
+                emit_item: true,
+            }),
+            Arc::new(BudgetPlugin {
+                name: "fast",
+                budget_ms: 20,
+                delay_ms: 0,
+                gate: None,
+                emit_item: true,
+            }),
+        ]);
+        let started = Instant::now();
+        let outcome = harness.run("x", 0, false);
+        let elapsed_ms = ms(started.elapsed());
+        assert_eq!(
+            ids(&outcome.items),
+            vec!["slow:item", "fast:item"],
+            "兼容路径必须收齐所有已调度源"
+        );
+        assert!(elapsed_ms >= 80.0, "应等慢源实际完成：{elapsed_ms}ms");
+        let slow = outcome.sources.iter().find(|s| s.id == "slow").unwrap();
+        assert!(slow.run_ms >= 80.0, "计时记真实耗时：{slow:?}");
+        assert!(
+            harness.rx.try_recv().is_err(),
+            "兼容路径（无 requestId）不发慢批事件"
+        );
+    }
+
+    #[test]
+    fn 迟到但先于快批完成的结果走慢批补发() {
+        let harness = Harness::new(vec![
+            Arc::new(BudgetPlugin {
+                name: "late",
+                budget_ms: 5,
+                delay_ms: 80,
+                gate: None,
+                emit_item: true,
+            }),
+            Arc::new(BudgetPlugin {
+                name: "ontime",
+                budget_ms: 4000,
+                delay_ms: 250,
+                gate: None,
+                emit_item: true,
+            }),
+        ]);
+        let outcome = harness.run("x", 9, true);
+        assert_eq!(
+            ids(&outcome.items),
+            vec!["ontime:item"],
+            "超出自有预算的迟到源不进快批"
+        );
+        let partial = harness.recv_partial(500);
+        assert_eq!(partial.request_id, 9);
+        assert_eq!(partial.source, "late");
+        assert_eq!(
+            ids(&partial.items),
+            vec!["late:item", "ontime:item"],
+            "迟到源以慢批完整快照补发"
+        );
+        let late = outcome.sources.iter().find(|s| s.id == "late").unwrap();
+        assert_eq!(late.run_ms, 5.0, "快批日志记其预算而非真实耗时");
+        let ontime = outcome.sources.iter().find(|s| s.id == "ontime").unwrap();
+        assert!(ontime.run_ms >= 200.0);
     }
 }

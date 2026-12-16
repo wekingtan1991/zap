@@ -146,13 +146,21 @@ const shownCount = () => {
   try { return readFileSync(logPath, 'utf8').split('\n').filter((l) => l.includes('shown\temit')).length; }
   catch { return -1; }
 };
+// #22 起搜索受面板可见性门控：以 Tauri 侧 is_visible 为准且不抢前台焦点
+const tauriVisible = async () => withMain(async (c) => {
+  const r = await c.send('Runtime.evaluate', {
+    expression: `window.__TAURI_INTERNALS__.invoke('plugin:window|is_visible', { label: 'main' })`,
+    returnByValue: true, awaitPromise: true,
+  });
+  return r.result?.value === true;
+}).catch(() => false);
 // 面板可见+输入聚焦的确定性恢复：隐藏则一次 toggle，可见但失焦则两连 toggle（藏→亮+夺焦）
 const ensurePanel = async () => {
-  if (visibleNative() !== 'visible') { summon(); await sleep(500); }
-  if (await focusInput(3)) return true;
+  if (!(await tauriVisible())) { summon(); await sleep(500); }
+  if ((await focusInput(3)) && (await tauriVisible())) return true;
   summon(); await sleep(500);
   summon(); await sleep(500);
-  return focusInput(5);
+  return (await focusInput(5)) && (await tauriVisible());
 };
 
 process.on('exit', () => { for (const pid of pids) killTree(pid); });

@@ -1,4 +1,5 @@
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, params};
 
@@ -32,6 +33,41 @@ pub struct ClipSettings {
 /// 未固定图片总字节预算（评审 P1-08）：500 条×16MB 理论上限 8GB 不设防，
 /// 256MB 预算外从最旧删起。条数上限仍由 RETENTION_LIMIT 把守（双阈值）
 pub const IMAGE_BUDGET_BYTES: i64 = 256 * 1024 * 1024;
+
+/// 剪贴板打分形态缓存（#22）：head 不可变，按 (rowid, head) 校验缓存
+/// MatchForms（含拼音转换）。每击键对 top-300 行现场转拼音是剪贴板搜索
+/// 在 clip 全局锁内的主要重复开销——缓存命中直接复用；head 变化（upsert
+/// 或极端 rowid 复用）时校验失败自动重建。锁序：先持 clip 连接锁再进本锁；
+/// 获取到 Arc 后释放缓存锁再打分，避免锁内做长文本匹配
+struct CachedHeadForms {
+    head: String,
+    forms: Arc<super::MatchForms>,
+}
+
+static FORMS_CACHE: Mutex<Option<std::collections::HashMap<i64, CachedHeadForms>>> =
+    Mutex::new(None);
+
+fn forms_for(rowid: i64, head: &str) -> Arc<super::MatchForms> {
+    let mut guard = FORMS_CACHE.lock().expect("clip forms cache poisoned");
+    let map = guard.get_or_insert_with(Default::default);
+    if map.len() > 4096 {
+        map.clear();
+    }
+    if let Some(cached) = map.get(&rowid)
+        && cached.head == head
+    {
+        return Arc::clone(&cached.forms);
+    }
+    let forms = Arc::new(super::MatchForms::new(head));
+    map.insert(
+        rowid,
+        CachedHeadForms {
+            head: head.to_string(),
+            forms: Arc::clone(&forms),
+        },
+    );
+    forms
+}
 
 /// 搜索历史：Rust 侧统一打分（含拼音）。空查询返回最近条目（固定置顶，呼出即见常用）；
 /// 文本查询下图片条目按 标题+副标题（含尺寸）参与打分同池竞争。
@@ -97,7 +133,7 @@ pub fn search(conn: &Connection, query: &str, limit: usize) -> Vec<SearchItem> {
     let mut scored: Vec<(f32, i64, i64, SearchItem)> = rows
         .iter()
         .filter_map(|(id, t, pinned, head, nl)| {
-            super::score_lowered(head, &q).map(|s| {
+            forms_for(*id, head).score(&q).map(|s| {
                 (
                     s,
                     *pinned,
@@ -452,5 +488,40 @@ mod tests {
             "拼音子序列应召回：{:?}",
             items.iter().map(|i| &i.title).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn 打分形态缓存按行号与head校验() {
+        let old = forms_for(424242, "微信");
+        assert!(old.score("weixin").is_some());
+        // 同 rowid 换了 head：缓存必须失效重建
+        let new = forms_for(424242, "设置");
+        assert!(new.score("shezhi").is_some());
+        assert!(new.score("weixin").is_none(), "head 变更后不得命中旧形态");
+    }
+
+    /// 手动实测 300 行打分冷/热耗时（#22）：
+    /// cargo test --lib clipboard::tests::剪贴板300行打分耗时 -- --ignored --nocapture
+    #[test]
+    #[ignore = "手动实测 300 行剪贴板打分冷/热耗时"]
+    fn 剪贴板300行打分耗时() {
+        let conn = mem_db();
+        for i in 0..300 {
+            let content = format!(
+                "第{i}条记录：把数据库连接串写到配置文件里，随手记笔记，DeepSeek 助手使用说明，请不要提交真实口令"
+            );
+            insert(&conn, &content, 1000 + i);
+        }
+        *FORMS_CACHE.lock().unwrap() = None;
+        let cold_at = std::time::Instant::now();
+        let hit = search(&conn, "suiji", 6);
+        let cold_ms = cold_at.elapsed().as_secs_f64() * 1000.0;
+        assert!(!hit.is_empty());
+        let warm_at = std::time::Instant::now();
+        for _ in 0..100 {
+            let _ = search(&conn, "suiji", 6);
+        }
+        let warm_ms = warm_at.elapsed().as_secs_f64() * 1000.0 / 100.0;
+        println!("clipboard 300 rows: cold={cold_ms:.2}ms warm_avg={warm_ms:.2}ms");
     }
 }
