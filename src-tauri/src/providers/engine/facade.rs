@@ -115,13 +115,7 @@ impl SearchEngine {
         clipimage::exists(&conn, id)
     }
 
-    /// 后台重建应用索引（面板呼出时调用）。10 秒内已扫过则跳过，
-    /// 避免连续呼出反复走目录树 + UWP 枚举；false = 本次跳过或上次未完成
-    pub fn refresh_apps(&self) -> bool {
-        self.apps.index.refresh_if_stale(apps::REFRESH_MIN_INTERVAL)
-    }
-
-    /// 后台重建「最近文件」索引（面板呼出时调用，10 秒节流与 apps 同窗）：
+    /// 后台重建「最近文件」索引（面板呼出时调用，10 秒节流）：
     /// 启动器常驻数日，只靠启动快照会越来越陈旧
     pub fn refresh_recents(&self) -> bool {
         self.recents.refresh_if_stale(apps::REFRESH_MIN_INTERVAL)

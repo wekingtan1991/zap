@@ -156,11 +156,10 @@ pub(crate) fn toggle_panel(app: &AppHandle, preset: Option<&str>) {
     if let Some(p) = preset {
         let _ = app.emit("zap://preset", p.to_string());
     }
-    // 面板呼出后台重建应用与最近文件索引（各自 10 秒节流）：新装/卸载的软件
-    // 与刚打开过的文件无需重启即可搜到
+    // 面板呼出只后台刷新最近文件（10 秒节流）；应用索引改由目录监听 + 低频
+    // 兜底驱动（#23），呼出不再触发全量重扫
     let engine = state.engine.clone();
     drop(tauri::async_runtime::spawn_blocking(move || {
-        engine.refresh_apps();
         engine.refresh_recents();
     }));
 }

@@ -69,6 +69,16 @@ pub(crate) async fn app_icons(
     blocking!(engine.app_icons(&keys))
 }
 
+/// 应用索引就绪状态（#23）：warming（后台首扫未完成）/ ready；前端在空结果时
+/// 据此提示「索引中」并在转 ready 后触发重搜
+#[tauri::command]
+pub(crate) async fn app_index_state(
+    state: tauri::State<'_, AppState>,
+) -> Result<crate::providers::apps::IndexStatus, String> {
+    let engine = state.engine.clone();
+    blocking!(engine.app_index_state())
+}
+
 // 面板开关类命令（hide_panel/set_hold_panel/set_stage_view）已拆至 panel.rs
 // （评审 P1-17 步 3），invoke_handler 引用 panel::* 路径；其余命令搬运口径
 // 不变：涉及 DB/DPAPI/剪贴板/HTTP 的一律 async + spawn_blocking——Tauri 同步

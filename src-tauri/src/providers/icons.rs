@@ -4,6 +4,31 @@
 
 use super::util::wide;
 
+/// 线程 COM 作用域（#23）：长驻扫描/图标线程只初始化一次，Drop 时配对
+/// CoUninitialize；调用方须保证所有 COM 对象在 drop 前已释放（各提取函数
+/// 的 COM 局部量都在函数内释放，CoUninitialize 只发生在函数返回之后）
+pub(crate) struct ComScope {
+    owned: bool,
+}
+
+impl ComScope {
+    pub(crate) fn init() -> Self {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        // S_OK=本线程首次初始化，S_FALSE=已初始化（都要配对 CoUninitialize）；
+        // RPC_E_CHANGED_MODE 等错误沿用现有线程态但不归本作用域收尾
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self { owned: hr.is_ok() }
+    }
+}
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 pub(crate) fn to_data_url(png: &[u8]) -> String {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as B64;
@@ -13,13 +38,12 @@ pub(crate) fn to_data_url(png: &[u8]) -> String {
 /// UWP/商店应用：枚举 shell:AppsFolder，补齐开始菜单 .lnk 覆盖不到的部分
 /// （如 Windows 计算器）。target 存 `shell:AppsFolder\<AUMID>`，打开时经 explorer。
 /// UWP（shell:AppsFolder\<AUMID>）条目图标：向条目请求图像工厂接口提取。
-/// 供 spawn_icon_backfill 在后台线程调用（scan_uwp 首扫不再现场提取）
-pub(crate) fn extract_uwp_icon(target: &str) -> Option<Vec<u8>> {
+/// 假定当前线程已初始化 COM（由持久扫描/图标线程的 ComScope 负责），
+/// COM 对象在函数返回前释放；供后台 backfill 线程复用一次 COM 初始化
+pub(crate) fn extract_uwp_icon_com_ready(target: &str) -> Option<Vec<u8>> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::DeleteObject;
-    use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IBindCtx,
-    };
+    use windows::Win32::System::Com::IBindCtx;
     use windows::Win32::UI::Shell::{
         IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
     };
@@ -27,24 +51,13 @@ pub(crate) fn extract_uwp_icon(target: &str) -> Option<Vec<u8>> {
 
     let app_path = wide(target);
     unsafe {
-        // COM 按线程初始化（2026-11-04 P2）：S_OK=本线程首次初始化，收尾权归
-        // 本调用、出口配对 CoUninitialize；S_OK 与 S_FALSE 都要配对收尾，
-        // （原「忽略错误继续用现有初始化」语义保留，只是不再漏配对）
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let owns_com = hr.is_ok();
-        let png = (|| {
-            let factory: IShellItemImageFactory =
-                SHCreateItemFromParsingName(PCWSTR(app_path.as_ptr()), None::<&IBindCtx>).ok()?;
-            let hbm = factory
-                .GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_BIGGERSIZEOK)
-                .ok()?;
-            let png = bitmap_to_rgba(hbm).and_then(|(w, h, buf)| bitmap_to_png(w, h, buf));
-            let _ = DeleteObject(hbm.into());
-            png
-        })();
-        if owns_com {
-            CoUninitialize();
-        }
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(app_path.as_ptr()), None::<&IBindCtx>).ok()?;
+        let hbm = factory
+            .GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_BIGGERSIZEOK)
+            .ok()?;
+        let png = bitmap_to_rgba(hbm).and_then(|(w, h, buf)| bitmap_to_png(w, h, buf));
+        let _ = DeleteObject(hbm.into());
         png
     }
 }

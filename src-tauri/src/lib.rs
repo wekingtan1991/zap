@@ -179,6 +179,7 @@ pub fn run() {
             commands::search,
             commands::tool_entries,
             commands::app_icons,
+            commands::app_index_state,
             panel::hide_panel,
             commands::open_item,
             commands::clip_pin,

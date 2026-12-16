@@ -1,4 +1,4 @@
-# 诊断与卡死现场采集（#21 / #22）
+# 诊断与卡死现场采集（#21 / #22 / #23）
 
 > 适用版本：v0.20.2 之后。目标：一次真实搜索能在 `zap.log` 里定位最慢源与锁等待；
 > 卡死时能按本文抓 dump 并知道先看哪些线程。日志不含 query 原文、剪贴板内容、
@@ -71,10 +71,31 @@
 | 行 | 字段 | 说明 |
 |---|---|---|
 | `perf open` | `total_ms` `clip_wait_ms` `clip_hold_ms` `items` | 空 query 呼出组装（含最近剪贴板识别） |
-| `perf apps_scan` | `total_ms` `walk_ms` `com_ms` `entries` | 应用索引扫描；`com_ms` = UWP AppsFolder 的 COM 枚举 |
-| `perf apps_refresh` | `total_ms` `entries` | 索引重建总耗时（含扫描 + 缓存清理 + 热替换） |
-| `perf icon_backfill` | `total_ms` `pending` `filled` | 后台图标补齐（COM/Shell 提取） |
+| `perf apps_scan` | `total_ms` `walk_ms` `com_ms` `entries` | 应用索引全量扫描（首扫 / 5 分钟兜底）；`com_ms` = UWP AppsFolder 的 COM 枚举 |
+| `perf apps_refresh` | `total_ms` `entries` `changed` | 索引全量刷新总耗时（扫描 + 按需重建 + 缓存清理 + 热替换）；`changed=0` 表示素材未变、未重建未清理 |
+| `perf apps_reconcile` | `total_ms` `entries` `added` `removed` `changed` | 开始菜单增量对账（监听事件去抖后或 10s 兜底）；素材无变化时各项计数为 0 |
+| `perf icon_backfill` | `total_ms` `pending` `filled` `skipped` | 后台图标补齐（COM/Shell 提取）；`pending` = 待补键数，`skipped` = 命中负缓存/退避跳过数 |
 | `perf winsys` | `total_ms` `windows` | 窗口快照重建（EnumWindows + 逐窗口进程路径） |
+
+### 2.2 应用索引增量（#23）语义与状态
+
+- 呼出面板不再触发应用全量重扫（仅保留最近剪贴板刷新）。应用索引由后台线程
+  `zap-app-index` 驱动：启动后先在 `zap-app-watch` 线程注册开始菜单目录监听
+  （`ReadDirectoryChangesW`），再做一次首扫（COM 在此线程 `ComScope` 初始化一次，
+  退出配对 `CoUninitialize`）；首扫完成前状态为 `warming`，完成后为 `ready`。
+- 监听变化事件去抖 300ms 后做**增量对账**（只重走开始菜单 `.lnk` 描述并 diff，
+  复用未变条目的拼音 forms 与图标键，只对新增/变更条目重建；无变化不发布、不清理）。
+  UWP AppsFolder 的 COM 枚举只随全量刷新（5 分钟兜底 / 首扫）执行。
+- 监听不健康（目录暂时不可用/打开失败）时自动重连，并退化为 10 秒低频增量对账；
+  监听失败日志只含重试间隔与错误，不记路径。
+- 图标回填由 `zap-app-icons` 单飞线程执行，成功写 `<key>.png`；失败写
+  `<key>.fail`（`attempts next_retry_unix_ms`）负缓存，重试退避 1 小时起指数翻倍、
+  封顶 24 小时，跨会话跳过且不改写标记。缓存 prune（清理孤儿 `.png`/`.fail`）只在
+  索引实际变化（全量或增量有增删改）时执行。
+- 就绪状态通过命令 `app_index_state` 返回 `{ state: "warming" | "ready", entries }`；
+  前端空结果且 `warming` 时显示「索引中」并轮询，转 `ready` 后自动重搜一次。
+- 索引发布走 `Arc` 快照短写锁切换，搜索只短读克隆快照；增量重建/图标提取/磁盘
+  清理均不持写锁，刷新期间搜索不出现写锁等待。
 
 ## 3. 采样开关
 
@@ -99,7 +120,8 @@ $env:ZAP_PERF_SAMPLE = "1"; $env:ZAP_PERF_SLOW_MS = "100"; .\zap.exe
 - 找最慢源：`Select-String -Path zap.log -Pattern "perf.search" | Select-Object -Last 50`，看每行 `slowest` 与 `src`。
 - 慢源补发：`Select-String -Path zap.log -Pattern "perf.search_slow"` 看 `source`、`late_ms` 与实际执行耗时；快批 `src` 中超预算源记的是预算值。
 - 锁排队：比较 `clip_wait_ms`（排队）与 `clip_hold_ms`（持锁执行）。等待高说明其他命令在抢连接；持有高说明 DB 源本身慢。
-- 长会话卡死前最后一条 `perf` 行的 `req`/`total_ms`，配合下方 dump 的线程栈时间段对照。搜索池线程名为 `zap-search-{0..3}`。
+- 长会话卡死前最后一条 `perf` 行的 `req`/`total_ms`，配合下方 dump 的线程栈时间段对照。搜索池线程名为 `zap-search-{0..3}`；应用索引相关线程为 `zap-app-index`（协调/全量扫描与首扫）、`zap-app-watch`（开始菜单目录监听，每个根目录一个）、`zap-app-icons`（图标回填）。
+- 应用索引增量：`Select-String -Path zap.log -Pattern "perf.apps_(scan|refresh|reconcile)|perf.icon_backfill"`；无变化呼出/对账应只有 `apps_reconcile` 且计数全 0，`apps_scan` 应只在启动与 5 分钟兜底出现。
 - P50/P95/P99 口径：同一台机器、预热后、连续 ≥50 次键入；从 `invoke("search")` 发出到结果 DOM commit，**不含 80ms 防抖**；按 `total_ms`（后端快批）与前端 `[zap] search perf`（dev）分别统计。慢批补发不重新计时首屏，单独看 `search_slow`。
 
 前端计时为 dev-only 控制台行（`[zap] search perf qlen=.. invoke=..ms commit=..ms total=..ms`），
