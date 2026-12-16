@@ -375,6 +375,12 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(2))
             .expect("应报告打开失败");
+        // open 闭包内先发信号再返回 Err，不健康置位发生在 watch_loop 收到 Err 之后
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unhealthy.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "打开失败后应置位不健康标记");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert_eq!(unhealthy.load(Ordering::SeqCst), 1);
         assert!(opens.load(Ordering::SeqCst) >= 1);
         stop.store(true, Ordering::SeqCst);
