@@ -126,3 +126,30 @@ pnpm bench:e2e
   命中）；为适配可见性门控，`ensurePanel` 改用 Tauri `is_visible`（不再用会抢焦点触发
   自动隐藏的 PowerShell 原生探针）。`cargo test --lib` 186 passed（6 ignored）、
   `pnpm test` 83 passed、clippy `-D warnings` 与 `cargo fmt --check` 通过。
+
+## 9. #24 窗口源后台快照与两处 CPU 回归（2026-12-16）
+
+- **窗口源模型**：独立线程 `zap-winsys` 立即产出首份快照，此后每轮刷新结束至少间隔
+  1.5s（固定延迟，慢刷新也休眠）；枚举期间不持快照锁，写锁只用于发布换 `Arc`；双重
+  预算（整轮 80ms / 单窗口 20ms），超时窗口丢弃并计 `skipped`，整轮耗尽保留旧快照
+  （`kept_old=1`）或发布已完成 partial；无响应窗口经 `IsHungAppWindow` 跳过；
+  PID→进程名缓存 5s TTL、上限 4096。搜索侧仅短读克隆快照，不 join 后台枚举。详见
+  `docs/diagnostics.md` §2.3。
+- **修复 #23 回归（appwatch 空转主因）**：`RdcwWatcher::wait` 曾把
+  `ReadDirectoryChangesW` 异步调用返回非零误判为「同步完成→目录有变化」。MSDN 语义为
+  异步调用返回非零仅表示请求已成功排队；实测临时空目录静置 2s 产生约 23 万次伪
+  Changed（USER_START 26 万、PROGRAMDATA 35 万），导致监听线程占满 CPU、无休止对账并与
+  内核通知缓冲耗尽（`0x800705AA`）相互放大，拖垮整机与 smoke 会话。修复为 `Ok(())`
+  与 `ERROR_IO_PENDING` 统一等待完成事件并取 `GetOverlappedResult`，仅真实完成才报变化；
+  新增「静置目录不产生伪事件」回归单测。
+- **修复 #24 实现缺陷（慢刷新自旋）**：`snapshot_loop` 原在刷新耗时超过 1.5s 周期时把
+  剩余等待算成 0 直接 `continue`，系统被拖慢后 `EnumWindows` 变慢即退化成零休眠忙循环。
+  改为每轮刷新后无条件 `recv_timeout(interval)`；新增「慢刷新也休眠不退化成忙循环」回归
+  单测。
+- **验证**：`cargo test --lib` 207 passed（7 ignored；winsys 8、appwatch 4）、
+  `pnpm test` 87 passed、clippy `-D warnings`、`cargo fmt --check`、`check:kb`、
+  `check:secrets`、`verify-version` 均通过。`pnpm build:smoke` 后隔离受控启动稳阶段
+  实测 `zap.exe` 稳态 CPU 0.74%（单核口径，12s 预热后测 8s）；`pnpm smoke` **10/10
+  通过、总耗时 177.3s**（S3b 多窗口后台快照 A=1 行 / B=1 行、S3 202 键、S8 `[E]` 0 条）；
+  该轮日志 `perf winsys` 采样 16 行、最大 `total_ms=10.36ms`、`budget_hit=0` /
+  `kept_old=0`，`perf apps_reconcile` 0 次、appwatch 警告 0 条。

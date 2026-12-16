@@ -1,4 +1,4 @@
-# 诊断与卡死现场采集（#21 / #22 / #23）
+# 诊断与卡死现场采集（#21 / #22 / #23 / #24）
 
 > 适用版本：v0.20.2 之后。目标：一次真实搜索能在 `zap.log` 里定位最慢源与锁等待；
 > 卡死时能按本文抓 dump 并知道先看哪些线程。日志不含 query 原文、剪贴板内容、
@@ -6,6 +6,8 @@
 >
 > #22 起搜索走「快批 + 慢批补发」（见 §2.1）：`perf search` 仍记录首屏快批的
 > 请求耗时，超时源的补发另有 `perf search_slow` 行；两者都不含查询原文。
+> #24 起窗口源改为后台快照线程（见 §2.3）：`perf winsys` 记录每一轮后台刷新及
+> 发布/回退情况，搜索热路径不再触发枚举。
 
 ## 1. 日志在哪
 
@@ -75,7 +77,7 @@
 | `perf apps_refresh` | `total_ms` `entries` `changed` | 索引全量刷新总耗时（扫描 + 按需重建 + 缓存清理 + 热替换）；`changed=0` 表示素材未变、未重建未清理 |
 | `perf apps_reconcile` | `total_ms` `entries` `added` `removed` `changed` | 开始菜单增量对账（监听事件去抖后或 10s 兜底）；素材无变化时各项计数为 0 |
 | `perf icon_backfill` | `total_ms` `pending` `filled` `skipped` | 后台图标补齐（COM/Shell 提取）；`pending` = 待补键数，`skipped` = 命中负缓存/退避跳过数 |
-| `perf winsys` | `total_ms` `windows` | 窗口快照重建（EnumWindows + 逐窗口进程路径） |
+| `perf winsys` | `total_ms` `windows` `fresh` `skipped` `budget_hit` `kept_old` `swap_ms` `read_wait_us` | 后台窗口快照刷新（`zap-winsys` 每轮刷新后间隔 1.5s）：`windows` = 当前发布快照条目数（`kept_old=1` 时为旧快照长度），`fresh` = 本轮成功探查窗口数，`skipped` = 无响应/窗口级超时跳过数（常规过滤不可见/工具窗/空标题不计），`budget_hit` = 80ms 整轮预算提前结束，`kept_old` = 预算耗尽保留旧快照，`swap_ms` = 发布换 Arc 耗时，`read_wait_us` = 自上次发布以来搜索侧读快照最大锁等待（微秒） |
 
 ### 2.2 应用索引增量（#23）语义与状态
 
@@ -96,6 +98,29 @@
   前端空结果且 `warming` 时显示「索引中」并轮询，转 `ready` 后自动重搜一次。
 - 索引发布走 `Arc` 快照短写锁切换，搜索只短读克隆快照；增量重建/图标提取/磁盘
   清理均不持写锁，刷新期间搜索不出现写锁等待。
+
+### 2.3 窗口源后台快照（#24）语义
+
+- 独立后台线程 `zap-winsys` 随启动立即产出首份快照，之后每轮刷新结束都至少间隔
+  1.5s 再刷下一轮（固定延迟：刷新耗时超过 1.5s 时仍休眠一整轮，慢枚举不会退化成
+  零间隔忙循环）；`SearchEngine` 启动时 `winsys::warm()` 幂等拉起。搜索侧只短读
+  克隆 `Arc` 快照，**不 join 未完成的枚举**；首份快照未就绪直接返回空（不同步枚举）。
+- 枚举期间不持任何快照锁：`EnumWindows` 只收集顶层句柄，逐窗口探查在锁外完成；
+  写锁只在发布换指针的微秒级窗口持有，`read_wait_us` 观测搜索侧读锁等待。
+- 双重预算：整轮 80ms、单窗口 20ms（传 `min(单窗口预算, 剩余整轮预算)`）。探查耗时
+  超出窗口预算即丢弃该窗口结果并计入 `skipped`，不重试；整轮预算耗尽且还有未处理
+  句柄时置 `budget_hit=1`。此时已有旧快照 → 保留旧快照（`kept_old=1`，搜索返回
+  stale）；尚无旧快照 → 发布已完成的 partial（一个也没探到则不发布，下轮重试）。
+- 无响应窗口经 `IsHungAppWindow` 跳过并计 `skipped`。跨进程顶层窗口标题读取仍用
+  `GetWindowTextW`：MSDN 保证目标有 caption 时由内核缓存返回、不向目标线程发消息；
+  本机实测目标 WndProc 阻塞 8s 时跨进程 `GetWindowTextW` 仍 1–5ms 返回，而
+  `SendMessageTimeoutW(WM_GETTEXT, SMTO_ABORTIFHUNG, 50ms)` 等满超时（约 60ms，
+  `ERROR_TIMEOUT`）且对提权窗口受 UIPI 影响——故未采用。`GetWindowTextLengthW`
+  预调用一并去掉（单次有界读取，缓冲 512 截断）。
+- PID→进程名缓存加 5s TTL：过期后重新 `OpenProcess + QueryFullProcessImageNameW`
+  解析，PID 复用不会长期显示错进程名；慢路径不持缓存锁，缓存超 4096 条整体清空。
+- 窗口匹配/排序（`score * 0.55 - 名次`、拼音 forms、id `win:{:x}`、target 十进制
+  hwnd、subtitle 进程名）与激活/粘贴逻辑保持不变。
 
 ## 3. 采样开关
 
@@ -120,7 +145,8 @@ $env:ZAP_PERF_SAMPLE = "1"; $env:ZAP_PERF_SLOW_MS = "100"; .\zap.exe
 - 找最慢源：`Select-String -Path zap.log -Pattern "perf.search" | Select-Object -Last 50`，看每行 `slowest` 与 `src`。
 - 慢源补发：`Select-String -Path zap.log -Pattern "perf.search_slow"` 看 `source`、`late_ms` 与实际执行耗时；快批 `src` 中超预算源记的是预算值。
 - 锁排队：比较 `clip_wait_ms`（排队）与 `clip_hold_ms`（持锁执行）。等待高说明其他命令在抢连接；持有高说明 DB 源本身慢。
-- 长会话卡死前最后一条 `perf` 行的 `req`/`total_ms`，配合下方 dump 的线程栈时间段对照。搜索池线程名为 `zap-search-{0..3}`；应用索引相关线程为 `zap-app-index`（协调/全量扫描与首扫）、`zap-app-watch`（开始菜单目录监听，每个根目录一个）、`zap-app-icons`（图标回填）。
+- 长会话卡死前最后一条 `perf` 行的 `req`/`total_ms`，配合下方 dump 的线程栈时间段对照。搜索池线程名为 `zap-search-{0..3}`；应用索引相关线程为 `zap-app-index`（协调/全量扫描与首扫）、`zap-app-watch`（开始菜单目录监听，每个根目录一个）、`zap-app-icons`（图标回填）；窗口快照线程为 `zap-winsys`（周期枚举，不阻塞搜索）。
+- 窗口源刷新：`Select-String -Path zap.log -Pattern "perf.winsys"`；`budget_hit=1` 且 `kept_old=1` 表示本轮超预算并回退旧快照，结合 `skipped`（无响应/超时窗口数）与 `total_ms` 判断是否长时间卡在个别窗口；`read_wait_us` 长期接近 0 说明搜索侧读快照无锁竞争。
 - 应用索引增量：`Select-String -Path zap.log -Pattern "perf.apps_(scan|refresh|reconcile)|perf.icon_backfill"`；无变化呼出/对账应只有 `apps_reconcile` 且计数全 0，`apps_scan` 应只在启动与 5 分钟兜底出现。
 - P50/P95/P99 口径：同一台机器、预热后、连续 ≥50 次键入；从 `invoke("search")` 发出到结果 DOM commit，**不含 80ms 防抖**；按 `total_ms`（后端快批）与前端 `[zap] search perf`（dev）分别统计。慢批补发不重新计时首屏，单独看 `search_slow`。
 
@@ -148,16 +174,17 @@ $env:ZAP_PERF_SAMPLE = "1"; $env:ZAP_PERF_SLOW_MS = "100"; .\zap.exe
 
 排查顺序：
 
-1. **主线程（UI）**：栈里出现 `sqlite3_step`、`GetWindowTextW`、`SHCreateItemFromParsingName`、`IEnumShellItems::Next`、`WaitForSingleObject` 中任意一个，说明主线程被同步 IO/COM 占住——这是长会话卡死最常见形态。
-2. **等锁线程**：栈落在 `std::sync::Mutex` / `parking_lot` / `WaitForSingleObject`，说明在等 `clip` 连接锁或窗口快照锁；对照 `clip_hold_ms` 判断谁持锁。
+1. **主线程（UI）**：栈里出现 `sqlite3_step`、`SHCreateItemFromParsingName`、`IEnumShellItems::Next`、`WaitForSingleObject` 中任意一个，说明主线程被同步 IO/COM 占住——这是长会话卡死最常见形态。
+2. **等锁线程**：栈落在 `std::sync::Mutex` / `parking_lot` / `WaitForSingleObject`，说明在等 `clip` 连接锁；对照 `clip_hold_ms` 判断谁持锁。窗口快照已改为 `Arc` 短读/短写（#24），不再有跨枚举持有的快照互斥锁。
 3. **COM/RPC 线程**：`CoCreateInstance`、`CoInitializeEx`、`RPC` 帧，多为 UWP AppsFolder 枚举或 Shell 图标提取卡住。
 4. **Everything/HTTP 线程**：`WinHttp`/socket 帧，多为 `files` 源 250ms 超时或端口探测。
+5. **窗口快照线程**：`zap-winsys` 栈里停在 `EnumWindows` / `GetWindowTextW` / `IsHungAppWindow` 只影响快照新鲜度（超时回退旧快照或保留 partial），不会拖住搜索；结合 `perf winsys` 的 `budget_hit` / `skipped` / `kept_old` 判断。
 
 ### 5.3 栈关键字速查
 
 | 关键字 | 可能卡点 |
 |---|---|
-| `GetWindowTextW` / `EnumWindows` | 窗口快照（`winsys`） |
+| `GetWindowTextW` / `EnumWindows` / `IsHungAppWindow` | 窗口快照（`winsys` 后台线程 `zap-winsys`，不阻塞搜索） |
 | `SHCreateItemFromParsingName` / `IEnumShellItems` | UWP COM 枚举（`apps_scan.com_ms`） |
 | `sqlite3_step` | 共享连接上的查询（`clip_hold_ms`） |
 | `WaitForSingleObject` / `NtWaitForSingleObject` | 锁等待或同步 IO |

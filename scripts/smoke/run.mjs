@@ -2,7 +2,8 @@
 // 全程跑 smoke 实例（identifier 隔离，数据目录本脚本开头重置），绝不碰生产数据。
 //
 //   S1 冷启动×3（spawn→CDP 就绪→杀）          S2 热键等价 toggle×50（二次启动信号，每 10 次查原生可见性）
-//   S3 搜索连打 200 键（20 轮×10 字符）        S4 剪贴板翻滚 50 条（watcher 收录，marker 落列表验证）
+//   S3 搜索连打 200 键（20 轮×10 字符）        S3b 多窗口搜索（后台快照周期刷新）
+//   S4 剪贴板翻滚 50 条（watcher 收录，marker 落列表验证）
 //   S5 大图复制（3000×3000 BGRA ≈36MB）       S6 写入中 kill→重启验活
 //   S7 kill→破坏库→重启（坏库软着陆实证）      S8 smoke 日志 [E] 清点
 //
@@ -257,6 +258,49 @@ console.log(`S0 隔离数据目录已重置：${smokeData}\n`);
     if (ok) note = `${keys} 键 / 20 轮全通`;
   }
   stage('S3 搜索连打 200 键', ok, note);
+}
+
+// S3b 多窗口搜索（#24 e2e）：两个真实可见 WinForms 窗口，后台快照周期刷新后可同时命中
+{
+  const WIN_A = 'ZAPSMOKE-ALPHA-7Q2';
+  const WIN_B = 'ZAPSMOKE-BETA-9K4';
+  const spawnForm = (title) => {
+    const script = `Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.Text = '${title}'; $f.Width = 360; $f.Height = 140; [System.Windows.Forms.Application]::Run($f)`;
+    const p = spawn('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script], { stdio: 'ignore' });
+    pids.add(p.pid);
+    return p;
+  };
+  const wA = spawnForm(WIN_A);
+  const wB = spawnForm(WIN_B);
+  let ok = false, note = '';
+  try {
+    await sleep(1800); // 留出 PowerShell/WinForms 建窗 + 至少一轮后台快照刷新
+    if (!(await ensurePanel())) { note = '验证时无法聚焦'; }
+    else {
+      const deadline = Date.now() + 8000;
+      let foundA = 0, foundB = 0;
+      while (Date.now() < deadline && alive(appPid)) {
+        // 先清空再输入：确保本轮查询重新发起 search（后台快照刷新不会自动重搜）
+        await withMain((c) => c.send('Runtime.evaluate', { expression: SET_VALUE(''), returnByValue: true }));
+        await sleep(120);
+        await withMain((c) => c.send('Runtime.evaluate', { expression: SET_VALUE('ZAPSMOKE'), returnByValue: true }));
+        await sleep(500);
+        const found = await withMain((c) => c.send('Runtime.evaluate', {
+          expression: `(() => { const ts = [...document.querySelectorAll('.zap-item .zap-title')].map(t => t.textContent); return [ts.filter(t => t.includes('${WIN_A}')).length, ts.filter(t => t.includes('${WIN_B}')).length]; })()`,
+          returnByValue: true,
+        })).then((r) => r.result.value).catch(() => [0, 0]);
+        [foundA, foundB] = found;
+        if (foundA > 0 && foundB > 0) break;
+      }
+      ok = foundA > 0 && foundB > 0 && alive(appPid);
+      note = ok ? `A=${foundA} 行 / B=${foundB} 行（后台周期快照）` : `未同时命中（A=${foundA} B=${foundB}，进程存活=${alive(appPid)}）`;
+    }
+  } finally {
+    killTree(wA.pid);
+    killTree(wB.pid);
+    await sleep(300);
+  }
+  stage('S3b 多窗口搜索（后台快照）', ok, note);
 }
 
 // S4 剪贴板翻滚 50 条
