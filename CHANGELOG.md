@@ -3,7 +3,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/)；版本号语义化（0.x 阶段以功能批次推进）。
 每版的完整提交明细见对应 tag 的 GitHub Releases 页。
 
-## [Unreleased]
+## [0.21.0] — 2026-12-16
 
 ### 性能
 
