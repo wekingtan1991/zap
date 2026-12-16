@@ -28,12 +28,23 @@ macro_rules! blocking {
 
 #[tauri::command]
 pub(crate) async fn search(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     query: String,
+    request_id: Option<u64>,
 ) -> Result<Vec<SearchItem>, String> {
     // 搜索在阻塞线程池执行：SQLite、窗口枚举、Everything HTTP 都不占主线程
     let engine = state.engine.clone();
-    blocking!(engine.search(&query))
+    // 旧前端不传 requestId → None：走收齐全源的兼容路径，不发事件；
+    // 新前端传 requestId → 分源预算快批 + 慢源超时后台补发（#22）
+    let Some(request_id) = request_id else {
+        return blocking!(engine.search(&query));
+    };
+    blocking!({
+        engine.search_streaming(&query, request_id, move |partial| {
+            let _ = app.emit("zap://search-partial", partial);
+        })
+    })
 }
 
 /// 常驻工具 Dock 的入口清单：与搜索结果彻底分离，前端挂载/呼出/设置页关闭后拉取。

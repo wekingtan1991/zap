@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### 性能
+
+- **搜索首屏与分源预算（#22）**：`search` 改为「快批 + 慢批补发」。`apps` / `clipboard` 保持内联首屏，`files` 预算 150ms、`winsys` 80ms、其余非 DB 源默认 50ms；超时源快批返回空并在固定 4 线程池后台继续，完成后经 `zap://search-partial` 补发按注册序合并的完整有序快照。新击键遇到占用中的慢源直接跳过、不排队不等待，慢源不阻塞后续击键；无 `requestId` 的旧前端走兼容单次路径（等齐所有源、不发事件）。前端按 `requestId` 丢弃过期回执与慢批，慢批按快照位次插入新条目（已有行相对顺序与按 `id` 保持的选中项不变、不重复）；搜索以窗口可见性为门控，隐藏清空 query 后不再发请求，挂载用 `isVisible()` 兼容重载。剪贴板打分按 `(rowid, head)` 缓存 `MatchForms`（300 行 debug 冷 7.30ms / 热均 4.22ms），非 ASCII query 跳过拼音匹配档；`SearchItem` 线协议、排序/固定/启动加权/拼音召回不变，`docs/diagnostics.md` 补充分源预算、慢批事件与 `perf search_slow` 字段
+
 ### 诊断
 
 - **搜索与卡死的可观测性（#21）**：`zap.log` 新增 `perf` 行——每次搜索按源记耗时（probe / 各源 / join / clip 锁等待与持有 / 总耗时），并记录应用索引刷新、UWP COM 枚举、图标补齐、窗口快照与空面板呼出；默认 1/10 采样、慢请求阈值（100ms）保底，热路径只做有界入队、由后台线程落盘（格式化+入队约 11µs/次，不足 P95 的 0.1%）；日志只记 query 长度，不记原文、剪贴板内容与路径。前端 dev 模式输出 `[zap] search perf`（invoke → 回执 → DOM commit）。新增 `docs/diagnostics.md`：字段表、采样开关（`ZAP_PERF_SAMPLE` / `ZAP_PERF_SLOW_MS`）与 Windows dump 采集/线程排查指引

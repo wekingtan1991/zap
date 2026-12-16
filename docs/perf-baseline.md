@@ -93,3 +93,36 @@ pnpm bench:e2e
   相对变化，不代表真实用户分布的绝对值。
 - 真实机器采样：在正式版上设 `ZAP_PERF_SAMPLE=1`，按 `docs/diagnostics.md` §4 的口径
   连续 ≥50 次键入后统计 `total_ms`。
+
+## 8. #22 分源预算与慢批补发（2026-12-16）
+
+针对 §3 中唯一 `files` 785ms 离群：`search` 从「等齐所有源」改为「快批 + 慢批补发」。
+
+- **分源预算**：`apps` / `clipboard`（needs_conn）仍在快批内联执行；`files` 150ms；
+  `winsys` 80ms；其余非 needs_conn 源默认 50ms（`Plugin::budget_ms`，见
+  `docs/diagnostics.md` §2.1）。
+- **执行模型**：固定 4 个常驻线程 `zap-search-{0..3}` 取代每击键新建线程；同一源上一
+  请求未结束时，新击键直接跳过该源（不排队不等待预算），慢源不阻塞后续击键；快批严格
+  只收录 `completed_at <= deadline` 的槽位，超时槽位返回空并在后台继续。
+- **慢批**：超时源完成后发 `zap://search-partial`（`requestId` + 完整有序快照：probe +
+  快批已收录 + 所有已到达慢批，按注册序拼接）；空结果不发事件。无 `requestId` 的
+  旧前端走 legacy 路径等齐所有源、不发事件（`SearchItem` 线协议不变）。
+- **前端**：按 `requestId` 校验回执/慢批（快批落地前到达的同请求慢批先缓冲再按序合并），
+  按快照位次插入新条目并去重，已有条目相对顺序与按 `id` 保持的选中项不变；查询变化/
+  隐藏/账号库切换递增代次丢弃旧回执；搜索以面板可见性为门控，隐藏清空 query 后不再
+  发 `search`，挂载用 `getCurrentWindow().isVisible()` 兼容 e2e reload。
+- **剪贴板打分**：`MatchForms` 按 `(rowid, head)` 缓存（`head` 不可变、命中复用
+  `Arc`），300 行 debug 实测冷 `7.30ms` / 热均 `4.22ms`
+  （`cargo test --lib 剪贴板300行打分耗时 -- --ignored --nocapture`）；非 ASCII query
+  跳过拼音匹配档（ASCII query 的 `suiji` / `weixin` 拼音召回保持不变）。
+- **回归锁**：Rust 单测含超时快批降级与后台补发有序快照、乱序慢批快照始终按注册序、
+  源占用时下一请求跳过且旧慢批带旧请求号、迟到但先于快批完成走慢批、legacy 不丢超预算
+  结果、核心源预算值；前端 `searchStream.test.ts` 锁定位次插入/去重/选中项按 id/乱序
+  幂等。验收的完整真机 P95 采样仍按 §6 复现流程在正式版采集（§7 边界同样适用）。
+- **最终构建验证（2026-12-16）**：`pnpm build:smoke` 通过；`pnpm bench:e2e` 标准三词
+  端到端 `json 27ms` / `note 4ms`（`set` 首问因 CDP 会话开销未捕获末键后 commit，脚本
+  既有口径限制）；同轮后端 `perf search` 样本 `total_ms` 0.23–3.35ms，无超预算慢源，
+  未见 `search_slow`。`pnpm smoke` 9/9 通过（含 S3 连续 202 键、S4 剪贴板 marker 9 行
+  命中）；为适配可见性门控，`ensurePanel` 改用 Tauri `is_visible`（不再用会抢焦点触发
+  自动隐藏的 PowerShell 原生探针）。`cargo test --lib` 186 passed（6 ignored）、
+  `pnpm test` 83 passed、clippy `-D warnings` 与 `cargo fmt --check` 通过。

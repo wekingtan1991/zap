@@ -39,6 +39,12 @@ impl MatchForms {
         if let Some(s) = score_plain(&self.lower, q_lower) {
             return Some(s);
         }
+        // 拼音形态只含 ASCII（小写拉丁字母/数字）：query 含非 ASCII 字符时
+        // 不可能命中拼音档，直接跳过；纯 ASCII 文本（无拼音形态）同理。
+        // 注意：ASCII query（suiji/weixin）仍须走拼音档保中文召回
+        if !q_lower.is_ascii() || self.full.is_empty() {
+            return None;
+        }
         if let Some(s) = score_plain(&self.full, q_lower) {
             return Some(s * 0.85);
         }

@@ -1,8 +1,11 @@
-# 诊断与卡死现场采集（#21）
+# 诊断与卡死现场采集（#21 / #22）
 
 > 适用版本：v0.20.2 之后。目标：一次真实搜索能在 `zap.log` 里定位最慢源与锁等待；
 > 卡死时能按本文抓 dump 并知道先看哪些线程。日志不含 query 原文、剪贴板内容、
 > 密码与路径——只记长度、耗时与源 id。
+>
+> #22 起搜索走「快批 + 慢批补发」（见 §2.1）：`perf search` 仍记录首屏快批的
+> 请求耗时，超时源的补发另有 `perf search_slow` 行；两者都不含查询原文。
 
 ## 1. 日志在哪
 
@@ -20,15 +23,48 @@
 |---|---|
 | `req` | 进程内自增请求号，便于同一行内对照 |
 | `qlen` | query 字符数（码点），**不记原文** |
-| `total_ms` | `search` 命令入口到返回的总耗时 |
+| `total_ms` | `search` 命令入口到返回的总耗时（流式时为首屏快批） |
 | `probe_ms` | 万能输入框识别（`probe_all`）耗时 |
-| `join_ms` | 等待并回收并行源线程的耗时 |
+| `join_ms` | 等待并行源完成或各自预算到期的耗时 |
 | `clip_wait_ms` | needs_conn 源等共享连接锁的总等待（apps + clipboard） |
 | `clip_hold_ms` | needs_conn 源持锁执行的总耗时（真正拖住 vault/设置的部分） |
-| `src_n` | 本次参与的源数量 |
+| `src_n` | 本次参与并已调度（Skipped 不计）的源数量 |
 | `slowest` / `slowest_ms` | 最慢源 id 与其耗时 |
 | `apps_ms` / `files_ms` / `winsys_ms` / `clipboard_ms` / `recent_ms` | 核心源固定字段；未参与时记 `0.00`，保证每行都可 grep |
-| `src` | 全部源明细：`id:ms` 逗号分隔，按注册序 |
+| `src` | 全部已调度源明细：`id:ms` 逗号分隔，按注册序；超预算槽位记预算值（`files:150.00`），实际耗时看 `search_slow` |
+
+### `perf search_slow`（慢源后台补发，每源一次）
+
+超时/迟到源在后台完成后经 `zap://search-partial` 补发时落一行（空结果不发事件也不落行）。
+
+| 字段 | 含义 |
+|---|---|
+| `req` | 前端请求号（`requestId`），与 `zap://search-partial` 负载一致；**不同于** `perf search` 行的 `req` 采样序号 |
+| `source` | 补发源 id（如 `files`） |
+| `items` | 该源补发的条目数 |
+| `late_ms` | 完成时刻超出该源预算的毫秒数 |
+| 行首耗时 | 该源实际执行耗时（`run_ms`） |
+
+### 2.1 流式搜索（#22）语义与事件
+
+- 分源预算：`apps` / `clipboard`（needs_conn）在快批内联执行不设预算；`files` 150ms；
+  `winsys` 80ms；其余非 needs_conn 源默认 50ms（`Plugin::budget_ms`）。
+- 快批：`search` 命令返回 `requestId` 对应查询的已按时完成条目（probe 置顶 + 按注册序）。
+  预算内的源若已完成则收录；超预算槽位返回空，源在固定 4 线程池后台继续。
+- 慢批事件 `zap://search-partial`：负载 `{ requestId, source, items }`，`items` 是
+  「probe + 快批已收录 + 所有已到达慢源」按注册序合并后的完整有序快照。同一查询可能
+  收到多条（不同源先后完成），前端按 `requestId` 过滤、按 id 去重并按快照位次插入，
+  已渲染条目相对顺序与选中项（按 id）不变；补发源结果为空时不发事件。
+- 取消/代次：前端查询变化、面板隐藏（`zap://hidden`）或进入账号库时递增代次并清空
+  缓冲，旧回执与旧 `requestId` 慢批一律丢弃；可见性门控确保隐藏期间（含清空 query 后）
+  不再发起 `search`。面板隐藏/重新呼出通过 `getCurrentWindow().isVisible()` 兼容重载。
+- 同源占用：上一请求的慢源仍在后台时，新击键直接跳过该源（不排队不等待预算），
+  旧结果即使到达也因旧 `requestId` 被丢弃；慢源不阻塞后续击键。
+- 兼容：`search` 命令 `requestId` 为可选参数；旧前端不传时后端走 legacy 单次路径
+  （等齐全部已调度源、不发慢批事件），旧前端可忽略未知事件 `zap://search-partial`。
+  `SearchItem` 线协议字段未变。
+- 日志隐私：快慢批事件与所有 perf 行只含 requestId、源 id、条目数、耗时；不记录
+  query 原文、剪贴板内容、密码或路径。
 
 ### 其他阶段行
 
@@ -61,9 +97,10 @@ $env:ZAP_PERF_SAMPLE = "1"; $env:ZAP_PERF_SLOW_MS = "100"; .\zap.exe
 ## 4. 怎么读
 
 - 找最慢源：`Select-String -Path zap.log -Pattern "perf.search" | Select-Object -Last 50`，看每行 `slowest` 与 `src`。
+- 慢源补发：`Select-String -Path zap.log -Pattern "perf.search_slow"` 看 `source`、`late_ms` 与实际执行耗时；快批 `src` 中超预算源记的是预算值。
 - 锁排队：比较 `clip_wait_ms`（排队）与 `clip_hold_ms`（持锁执行）。等待高说明其他命令在抢连接；持有高说明 DB 源本身慢。
-- 长会话卡死前最后一条 `perf` 行的 `req`/`total_ms`，配合下方 dump 的线程栈时间段对照。
-- P50/P95/P99 口径：同一台机器、预热后、连续 ≥50 次键入；从 `invoke("search")` 发出到结果 DOM commit，**不含 80ms 防抖**；按 `total_ms`（后端）与前端 `[zap] search perf`（dev）分别统计。
+- 长会话卡死前最后一条 `perf` 行的 `req`/`total_ms`，配合下方 dump 的线程栈时间段对照。搜索池线程名为 `zap-search-{0..3}`。
+- P50/P95/P99 口径：同一台机器、预热后、连续 ≥50 次键入；从 `invoke("search")` 发出到结果 DOM commit，**不含 80ms 防抖**；按 `total_ms`（后端快批）与前端 `[zap] search perf`（dev）分别统计。慢批补发不重新计时首屏，单独看 `search_slow`。
 
 前端计时为 dev-only 控制台行（`[zap] search perf qlen=.. invoke=..ms commit=..ms total=..ms`），
 与后端 `perf search` 行按时间对齐；生产不上送、不新增 IPC。

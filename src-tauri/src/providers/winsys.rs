@@ -247,6 +247,10 @@ impl super::plugin::Plugin for WinsysPlugin {
     fn id(&self) -> &'static str {
         "winsys"
     }
+    /// #21 基线窗口源 P95 6.29ms、最坏 26ms；快照重建偶发更慢时 80ms 兜底
+    fn budget_ms(&self) -> u64 {
+        80
+    }
     fn search(&self, query: &str, _conn: Option<&rusqlite::Connection>) -> Vec<SearchItem> {
         search(query, 5)
     }

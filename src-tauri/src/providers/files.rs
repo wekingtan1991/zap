@@ -213,6 +213,11 @@ impl super::plugin::Plugin for FilesPlugin {
     fn id(&self) -> &'static str {
         "files"
     }
+    /// #21 基线 files 离群 785ms（Everything 三候选端口探测 250ms×3）：
+    /// 预算 150ms 先返回快批，探测在后台继续，就绪后补发
+    fn budget_ms(&self) -> u64 {
+        150
+    }
     fn search(&self, query: &str, _conn: Option<&rusqlite::Connection>) -> Vec<SearchItem> {
         search(query, 8)
     }
