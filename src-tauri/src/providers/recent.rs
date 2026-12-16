@@ -133,6 +133,9 @@ impl Default for RecentsPlugin {
 }
 
 impl super::plugin::Plugin for RecentsPlugin {
+    fn id(&self) -> &'static str {
+        "recent"
+    }
     fn search(&self, query: &str, _conn: Option<&rusqlite::Connection>) -> Vec<SearchItem> {
         let entries = self.entries.read().expect("recents poisoned").clone();
         search(&entries, query, 5)

@@ -193,6 +193,9 @@ pub fn is_known_target(target: &str) -> bool {
 pub struct SettingsPlugin;
 
 impl super::plugin::Plugin for SettingsPlugin {
+    fn id(&self) -> &'static str {
+        "settings"
+    }
     fn search(&self, query: &str, _conn: Option<&rusqlite::Connection>) -> Vec<SearchItem> {
         search(query, 8)
     }

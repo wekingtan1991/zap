@@ -53,6 +53,13 @@ pub trait Plugin: Send + Sync {
     fn meta(&self) -> Option<PluginMeta> {
         None
     }
+
+    /// 诊断用源标识（#21）：perf 日志按源计时，字段值必须稳定可 grep。
+    /// 可开关插件直接复用设置 id；核心源（meta=None）各自覆写为
+    /// apps/files/winsys/clipboard/recent，未覆写时退回 "plugin"
+    fn id(&self) -> &'static str {
+        self.meta().map(|m| m.id).unwrap_or("plugin")
+    }
     /// 面板呼出（空 query）时对最新一条剪贴板的识别。
     /// 返回条目置顶展示；clip_rowid 是 clipboard_history 主键，用于按需回查原文
     /// （条目本身只带类型摘要，不携带内容——列表会明文渲染 title/subtitle）。

@@ -2,6 +2,7 @@ import React, {
   useMemo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -42,10 +43,14 @@ import {
   type WorkbenchSource,
 } from "@/views/appTypes";
 import { renderSubViews } from "@/views/SubViews";
+import { formatSearchPerf, type SearchTiming } from "@/lib/perf";
 
 function AppView() {
   const [query, setQuery] = useState("");
   const [items, setItems] = useState<SearchItem[]>([]);
+  /// 搜索链路采样（#21）：命令处记 invoke 往返，items 落地后的 layout effect
+  /// 记 DOM commit——分开才能区分「后端慢」与「渲染慢」
+  const pendingPerfRef = useRef<SearchTiming | null>(null);
   /// 常驻工具 Dock：后端插件入口 + 前端状态注入（Everything），与结果列表
   /// 完全分离——入口不再占列表黄金地产，Dock 空态/搜索态位置恒定
   const [dockEntries, setDockEntries] = useState<DockEntry[]>([]);
@@ -357,8 +362,13 @@ function AppView() {
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
-        const res = await invoke<SearchItem[]>("search", { query: query.trim() });
+        // #21：t0 在防抖之后——P95 口径不含 80ms 防抖，只测请求与渲染
+        const q = query.trim();
+        const t0 = performance.now();
+        const res = await invoke<SearchItem[]>("search", { query: q });
+        const t1 = performance.now();
         if (cancelled) return;
+        pendingPerfRef.current = { qlen: Array.from(q).length, t0, t1, t2: 0 };
         setItems(res);
         setActive(0);
       } catch {
@@ -370,6 +380,16 @@ function AppView() {
       clearTimeout(timer);
     };
   }, [query, isVault]);
+
+  // 结果 DOM commit：layout effect 在 React 提交后同步跑，与 e2e「末键后首个
+  // commit」口径一致；dev-only 控制台输出，不上送、不改生产行为
+  useLayoutEffect(() => {
+    const t = pendingPerfRef.current;
+    if (!t) return;
+    pendingPerfRef.current = null;
+    t.t2 = performance.now();
+    if (import.meta.env.DEV) console.info(formatSearchPerf(t));
+  }, [items]);
 
   const activate = useCallback((item: SearchItem) => {
     // 打开失败后端不收面板：这里 toast 报因，用户可另选条目

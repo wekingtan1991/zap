@@ -128,13 +128,28 @@ impl AppIndex {
         if let Some(dir) = cache {
             let _ = fs::create_dir_all(dir);
         }
+        let walk_at = Instant::now();
         let mut entries = Vec::new();
         for root in roots {
             walk(root, 0, cache, mem, &mut entries);
         }
+        let walk_ms = walk_at.elapsed();
+        // COM 枚举单列：UWP AppsFolder 走 SHCreateItemFromParsingName + IEnumShellItems，
+        // 卡在 COM 时能一眼与目录遍历区分（#21）
+        let com_at = Instant::now();
         if uwp {
             scan_uwp(cache, mem, &mut entries);
         }
+        let com_ms = com_at.elapsed();
+        super::diag::log_stage(
+            "apps_scan",
+            (walk_ms + com_ms).as_secs_f64() * 1000.0,
+            &[
+                ("walk_ms", format!("{:.2}", walk_ms.as_secs_f64() * 1000.0)),
+                ("com_ms", format!("{:.2}", com_ms.as_secs_f64() * 1000.0)),
+                ("entries", entries.len().to_string()),
+            ],
+        );
         entries
     }
 
@@ -143,6 +158,7 @@ impl AppIndex {
         if self.refreshing.swap(true, Ordering::SeqCst) {
             return false;
         }
+        let at = Instant::now();
         let mem: MemIcons = self
             .entries
             .read()
@@ -151,12 +167,18 @@ impl AppIndex {
             .filter_map(|e| e.icon.clone().map(|ic| (e.icon_key, ic)))
             .collect();
         let fresh = Self::collect(&self.roots, self.cache.as_deref(), self.uwp, &mem);
+        let n = fresh.len();
         if let Some(dir) = &self.cache {
             Self::prune_cache(dir, &fresh);
         }
         *self.entries.write().expect("app index poisoned") = Arc::new(fresh);
         self.refreshing.store(false, Ordering::SeqCst);
         *self.last_refresh.lock().expect("last_refresh poisoned") = Some(Instant::now());
+        super::diag::log_stage(
+            "apps_refresh",
+            at.elapsed().as_secs_f64() * 1000.0,
+            &[("entries", n.to_string())],
+        );
         true
     }
 
@@ -179,6 +201,7 @@ impl AppIndex {
     pub fn spawn_icon_backfill(self: &std::sync::Arc<Self>) {
         let this = std::sync::Arc::clone(self);
         std::thread::spawn(move || {
+            let at = Instant::now();
             let pending: Vec<(usize, String, u64)> = {
                 let es = this.entries.read().expect("app index poisoned");
                 es.iter()
@@ -187,7 +210,13 @@ impl AppIndex {
                     .map(|(i, e)| (i, e.path.clone(), e.icon_key))
                     .collect()
             };
+            let pending_n = pending.len();
             if pending.is_empty() {
+                super::diag::log_stage(
+                    "icon_backfill",
+                    at.elapsed().as_secs_f64() * 1000.0,
+                    &[("pending", "0".into()), ("filled", "0".into())],
+                );
                 return;
             }
             let mut fills: Vec<(usize, String, Option<String>)> = Vec::new();
@@ -204,6 +233,14 @@ impl AppIndex {
                     fills.push((i, path, Some(to_data_url(&png))));
                 }
             }
+            super::diag::log_stage(
+                "icon_backfill",
+                at.elapsed().as_secs_f64() * 1000.0,
+                &[
+                    ("pending", pending_n.to_string()),
+                    ("filled", fills.len().to_string()),
+                ],
+            );
             if fills.is_empty() {
                 return;
             }
@@ -551,6 +588,9 @@ pub struct AppsPlugin {
 }
 
 impl super::plugin::Plugin for AppsPlugin {
+    fn id(&self) -> &'static str {
+        "apps"
+    }
     /// 启动统计的读取走 clip 连接（表小、全量快），needs_conn = true
     fn needs_conn(&self) -> bool {
         true
