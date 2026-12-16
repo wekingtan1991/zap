@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::{
@@ -10,11 +11,46 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
-/// pid → 进程名词缓存：窗口切换器每次击键都逐窗口取进程名，
-/// OpenProcess + QueryFullProcessImageName 不便宜；pid 的进程名终身不变，
-/// 查询结果缓存即可。超上限整体清空，防 pid 复用后映射长期陈旧。
-static PID_STEMS: LazyLock<Mutex<HashMap<u32, String>>> =
+/// PID→进程名缓存 TTL（#24）：PID 会被系统复用，过期后重新解析；5 秒覆盖
+/// 若干轮窗口快照，又能在复用后快速纠偏
+pub(crate) const PID_STEM_TTL: Duration = Duration::from_secs(5);
+const PID_STEM_CACHE_CAP: usize = 4096;
+
+struct StemEntry {
+    stem: String,
+    expires_at: Instant,
+}
+
+/// pid → 进程名缓存：OpenProcess + QueryFullProcessImageName 不便宜；
+/// TTL 到期重新解析防 pid 复用串名，超上限整体清空防无限增长
+static PID_STEMS: LazyLock<Mutex<HashMap<u32, StemEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cache_get(cache: &HashMap<u32, StemEntry>, pid: u32, now: Instant) -> Option<String> {
+    cache
+        .get(&pid)
+        .filter(|e| now < e.expires_at)
+        .map(|e| e.stem.clone())
+}
+
+fn cache_put(
+    cache: &mut HashMap<u32, StemEntry>,
+    pid: u32,
+    stem: String,
+    now: Instant,
+    ttl: Duration,
+) {
+    if cache.len() >= PID_STEM_CACHE_CAP {
+        cache.clear();
+    }
+    cache.insert(
+        pid,
+        StemEntry {
+            stem,
+            expires_at: now + ttl,
+        },
+    );
+}
 
 pub fn hwnd_pid(hwnd: HWND) -> Option<u32> {
     let mut pid = 0u32;
@@ -45,23 +81,22 @@ pub fn process_path_of_pid(pid: u32) -> Option<String> {
 }
 
 pub fn process_stem_of_pid(pid: u32) -> Option<String> {
-    const CACHE_CAP: usize = 4096;
-    let mut cache = PID_STEMS.lock().expect("pid stems poisoned");
-    if cache.len() > CACHE_CAP {
-        cache.clear();
+    let now = Instant::now();
+    {
+        let cache = PID_STEMS.lock().expect("pid stems poisoned");
+        if let Some(stem) = cache_get(&cache, pid, now) {
+            return Some(stem);
+        }
     }
-    if let Some(stem) = cache.get(&pid) {
-        return Some(stem.clone());
-    }
+    // 慢路径不持缓存锁：OpenProcess 可能阻塞其他命中缓存的调用方
     let stem = process_path_of_pid(pid).and_then(|path| {
         Path::new(&path)
             .file_stem()
             .map(|s| s.to_string_lossy().to_lowercase())
-    });
-    if let Some(s) = &stem {
-        cache.insert(pid, s.clone());
-    }
-    stem
+    })?;
+    let mut cache = PID_STEMS.lock().expect("pid stems poisoned");
+    cache_put(&mut cache, pid, stem.clone(), Instant::now(), PID_STEM_TTL);
+    Some(stem)
 }
 
 /// 以管理员身份运行（ShellExecuteW "runas"，弹一次 UAC；取消/失败返回 Err）
@@ -129,4 +164,48 @@ pub fn close_window(hwnd_val: isize) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn close_window(_hwnd_val: isize) -> Result<(), String> {
     Err("仅支持 Windows".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid缓存命中与ttl过期重查() {
+        let mut cache: HashMap<u32, StemEntry> = HashMap::new();
+        let t0 = Instant::now();
+        assert_eq!(cache_get(&cache, 7, t0), None);
+        cache_put(&mut cache, 7, "old.exe".into(), t0, PID_STEM_TTL);
+        assert_eq!(
+            cache_get(&cache, 7, t0 + Duration::from_secs(1)).as_deref(),
+            Some("old.exe")
+        );
+        // TTL 到期后不再返回旧名：生产路径会重新解析进程路径
+        assert_eq!(cache_get(&cache, 7, t0 + PID_STEM_TTL), None);
+        // 模拟 PID 复用：重新解析拿到新名并覆盖
+        cache_put(
+            &mut cache,
+            7,
+            "new.exe".into(),
+            t0 + PID_STEM_TTL,
+            PID_STEM_TTL,
+        );
+        assert_eq!(
+            cache_get(&cache, 7, t0 + PID_STEM_TTL + Duration::from_secs(1)).as_deref(),
+            Some("new.exe")
+        );
+    }
+
+    #[test]
+    fn pid缓存超上限清空防无限增长() {
+        let mut cache: HashMap<u32, StemEntry> = HashMap::new();
+        let now = Instant::now();
+        for pid in 0..PID_STEM_CACHE_CAP as u32 {
+            cache_put(&mut cache, pid, format!("p{pid}.exe"), now, PID_STEM_TTL);
+        }
+        assert_eq!(cache.len(), PID_STEM_CACHE_CAP);
+        cache_put(&mut cache, 999_999, "last.exe".into(), now, PID_STEM_TTL);
+        assert_eq!(cache.len(), 1, "超上限整体清空再插入");
+        assert_eq!(cache_get(&cache, 999_999, now).as_deref(), Some("last.exe"));
+    }
 }

@@ -142,7 +142,7 @@ fn sleep_stoppable(stop: &AtomicBool, dur: Duration) {
     }
 }
 
-/// ReadDirectoryChangesW 监听器：overlapped + 手动重置事件实现可超时等待。
+/// ReadDirectoryChangesW 监听器：overlapped + 事件实现可超时等待。
 /// 句柄含裸指针非 Send，实例只在监听线程内创建/使用/释放。
 struct RdcwWatcher {
     dir: HANDLE,
@@ -239,8 +239,14 @@ impl RootWatcher for RdcwWatcher {
                 None,
             );
             match res {
-                // 同步完成：事件可能未置位，直接视为有变化
-                Ok(()) => Ok(WaitOutcome::Changed),
+                // 异步调用返回非零仅表示请求已成功排队（MSDN ReadDirectoryChangesW），
+                // 不代表目录已有变化；完成后由事件 + GetOverlappedResult 通知。
+                // 旧实现把 Ok(()) 当作「同步完成→有变化」，静置目录也会不停返回
+                // Changed：监听线程空转占满 CPU、对账风暴、内核通知缓冲耗尽
+                Ok(()) => {
+                    self.pending = true;
+                    self.wait_pending(timeout)
+                }
                 Err(e) if is_win32(&e, ERROR_IO_PENDING) => {
                     self.pending = true;
                     self.wait_pending(timeout)
@@ -424,6 +430,59 @@ mod tests {
         fs::write(dir.join("新装应用.lnk"), b"x").unwrap();
         rx.recv_timeout(Duration::from_secs(3))
             .expect("应捕获到临时目录新增文件");
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert_eq!(unhealthy.load(Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 静置目录不应报告变化，写入文件后仍应正常触发
+    /// （回归：RDCW 异步调用返回非零仅表示已排队，曾被误判为同步完成→Changed 风暴）
+    #[test]
+    fn 真实目录静置不产生伪事件() {
+        let dir = std::env::temp_dir().join(format!(
+            "zap_appwatch_idle_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let unhealthy = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop_t = stop.clone();
+        let unhealthy_t = unhealthy.clone();
+        let hits_t = hits.clone();
+        let root = dir.clone();
+        let handle = std::thread::spawn(move || {
+            watch_root(
+                root,
+                stop_t,
+                unhealthy_t,
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                move || {
+                    hits_t.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        });
+        // 覆盖多个等待周期：旧实现会在这段时间刷出成百上千次伪事件
+        std::thread::sleep(Duration::from_millis(400));
+        let idle_hits = hits.load(Ordering::SeqCst);
+        assert_eq!(
+            idle_hits, 0,
+            "静置目录不应产生伪 Changed（实际 {idle_hits} 次）"
+        );
+        // 真变化仍需被捕获
+        fs::write(dir.join("新装应用.lnk"), b"x").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while hits.load(Ordering::SeqCst) == idle_hits {
+            assert!(Instant::now() < deadline, "真变化应触发 Changed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         stop.store(true, Ordering::SeqCst);
         handle.join().unwrap();
         assert_eq!(unhealthy.load(Ordering::SeqCst), 0);

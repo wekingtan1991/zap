@@ -79,6 +79,9 @@ impl SearchEngine {
         let icon_cache = db_path.parent().map(|p| p.join("icons"));
         let index = std::sync::Arc::new(apps::AppIndex::empty(icon_cache.as_deref()));
         index.warm();
+        // 窗口快照后台化（#24）：独立线程周期刷新，搜索只读 Arc 快照，
+        // 不再同步枚举/不持全局锁；首份快照未就绪返回空
+        winsys::warm();
         let apps = std::sync::Arc::new(apps::AppsPlugin { index });
         let shortcuts = std::sync::Arc::new(shortcuts::ShortcutsPlugin::new(&conn));
         let recents = std::sync::Arc::new(recent::RecentsPlugin::new());

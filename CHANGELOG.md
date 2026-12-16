@@ -7,12 +7,18 @@
 
 ### 性能
 
+- **窗口源超时与后台快照（#24）**：窗口枚举移出搜索热路径——`zap-winsys` 后台线程启动即产首份快照、之后每 1.5s 周期刷新；搜索只短读克隆 `Arc` 快照（不再跨 `EnumWindows`/`GetWindowTextW` 持快照锁，首份未就绪返回空、不 join 枚举）。枚举只收集句柄，逐窗口在锁外探查，整轮 80ms / 单窗口 20ms 双重预算：`IsHungAppWindow` 跳过无响应窗口，窗口级超时丢弃结果不重试；整轮超预算时已有旧快照则回退旧快照（stale），首份快照未成则保留已完成 partial（空不发布）。跨进程标题读取保留 `GetWindowTextW`（内核缓存标题，实测目标 WndProc 阻塞时仍 1–5ms；`SendMessageTimeoutW(WM_GETTEXT)` 等满超时且受 UIPI 影响，未采用）。PID→进程名缓存加 5s TTL（过期重解析防 PID 复用，慢路径不持锁、超 4096 清空）。匹配/排序/激活/粘贴不变；`perf winsys` 扩展 `fresh`/`skipped`/`budget_hit`/`kept_old`/`swap_ms`/`read_wait_us`；smoke 新增 S3b 多窗口搜索阶段；`docs/diagnostics.md` 补充 §2.3 与线程说明
 - **应用索引增量与就绪态（#23）**：呼出面板不再触发应用全量重扫。后台 `zap-app-index` 协调线程随启动先挂开始菜单目录监听（`ReadDirectoryChangesW`，`zap-app-watch`）再首扫；变化事件去抖 300ms 后只对开始菜单 `.lnk` 描述做增量对账（复用未变条目的拼音 forms 与图标键，无变化不发布不清理），监听不健康时退化为 10 秒低频对账，5 分钟一次全量兜底（UWP AppsFolder COM 枚举仅在首扫与全量）。索引以 `Arc` 快照短写锁发布、搜索短读克隆；图标表独立、后台 `zap-app-icons` 单飞回填不深拷贝条目，刷新期间搜索无写锁长等待；prune 只在索引实际变化时运行。COM 生命周期修正为协调线程与图标线程各初始化一次并配对 `CoUninitialize`（COM 对象函数内先释放）。图标失败写 `.fail` 负缓存（1 小时起指数退避、封顶 24 小时，跨会话跳过）。新增 `app_index_state` 命令暴露 `warming/ready` 与条目数，首扫未完成时空结果提示「索引中」并于就绪后自动重搜；`docs/diagnostics.md` 补充 `apps_reconcile`、`apps_refresh.changed`、`icon_backfill.skipped` 与线程说明
 - **搜索首屏与分源预算（#22）**：`search` 改为「快批 + 慢批补发」。`apps` / `clipboard` 保持内联首屏，`files` 预算 150ms、`winsys` 80ms、其余非 DB 源默认 50ms；超时源快批返回空并在固定 4 线程池后台继续，完成后经 `zap://search-partial` 补发按注册序合并的完整有序快照。新击键遇到占用中的慢源直接跳过、不排队不等待，慢源不阻塞后续击键；无 `requestId` 的旧前端走兼容单次路径（等齐所有源、不发事件）。前端按 `requestId` 丢弃过期回执与慢批，慢批按快照位次插入新条目（已有行相对顺序与按 `id` 保持的选中项不变、不重复）；搜索以窗口可见性为门控，隐藏清空 query 后不再发请求，挂载用 `isVisible()` 兼容重载。剪贴板打分按 `(rowid, head)` 缓存 `MatchForms`（300 行 debug 冷 7.30ms / 热均 4.22ms），非 ASCII query 跳过拼音匹配档；`SearchItem` 线协议、排序/固定/启动加权/拼音召回不变，`docs/diagnostics.md` 补充分源预算、慢批事件与 `perf search_slow` 字段
 
 ### 诊断
 
 - **搜索与卡死的可观测性（#21）**：`zap.log` 新增 `perf` 行——每次搜索按源记耗时（probe / 各源 / join / clip 锁等待与持有 / 总耗时），并记录应用索引刷新、UWP COM 枚举、图标补齐、窗口快照与空面板呼出；默认 1/10 采样、慢请求阈值（100ms）保底，热路径只做有界入队、由后台线程落盘（格式化+入队约 11µs/次，不足 P95 的 0.1%）；日志只记 query 长度，不记原文、剪贴板内容与路径。前端 dev 模式输出 `[zap] search perf`（invoke → 回执 → DOM commit）。新增 `docs/diagnostics.md`：字段表、采样开关（`ZAP_PERF_SAMPLE` / `ZAP_PERF_SLOW_MS`）与 Windows dump 采集/线程排查指引
+
+### 修复
+
+- **开始菜单监听空转导致 CPU 占满（#23 回归）**：`ReadDirectoryChangesW` 异步调用返回非零仅表示请求已成功排队，原实现误判为「同步完成→目录有变化」，静置目录也会以数万次/秒返回 `Changed`：监听线程占满 CPU 并触发无休止的增量对账，反复申请内核通知缓冲最终耗尽系统资源（`0x800705AA`），连带拖慢整机与搜索。改为排队后等待完成事件并取 `GetOverlappedResult` 结果，仅真实完成才报变化；新增「静置目录不产生伪事件」单测
+- **窗口快照循环慢刷新不自旋（#24）**：`snapshot_loop` 原先在刷新耗时超过 1.5s 时把等待时间算成 0 直接 `continue`，慢枚举一旦触发就退化成无休眠忙循环并持续抢桌面锁；改为每轮刷新结束后固定等待一个周期，新增回归单测
 
 ## [0.20.2] — 2026-11-24
 
