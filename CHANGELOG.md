@@ -7,6 +7,7 @@
 
 ### 性能
 
+- **应用索引增量与就绪态（#23）**：呼出面板不再触发应用全量重扫。后台 `zap-app-index` 协调线程随启动先挂开始菜单目录监听（`ReadDirectoryChangesW`，`zap-app-watch`）再首扫；变化事件去抖 300ms 后只对开始菜单 `.lnk` 描述做增量对账（复用未变条目的拼音 forms 与图标键，无变化不发布不清理），监听不健康时退化为 10 秒低频对账，5 分钟一次全量兜底（UWP AppsFolder COM 枚举仅在首扫与全量）。索引以 `Arc` 快照短写锁发布、搜索短读克隆；图标表独立、后台 `zap-app-icons` 单飞回填不深拷贝条目，刷新期间搜索无写锁长等待；prune 只在索引实际变化时运行。COM 生命周期修正为协调线程与图标线程各初始化一次并配对 `CoUninitialize`（COM 对象函数内先释放）。图标失败写 `.fail` 负缓存（1 小时起指数退避、封顶 24 小时，跨会话跳过）。新增 `app_index_state` 命令暴露 `warming/ready` 与条目数，首扫未完成时空结果提示「索引中」并于就绪后自动重搜；`docs/diagnostics.md` 补充 `apps_reconcile`、`apps_refresh.changed`、`icon_backfill.skipped` 与线程说明
 - **搜索首屏与分源预算（#22）**：`search` 改为「快批 + 慢批补发」。`apps` / `clipboard` 保持内联首屏，`files` 预算 150ms、`winsys` 80ms、其余非 DB 源默认 50ms；超时源快批返回空并在固定 4 线程池后台继续，完成后经 `zap://search-partial` 补发按注册序合并的完整有序快照。新击键遇到占用中的慢源直接跳过、不排队不等待，慢源不阻塞后续击键；无 `requestId` 的旧前端走兼容单次路径（等齐所有源、不发事件）。前端按 `requestId` 丢弃过期回执与慢批，慢批按快照位次插入新条目（已有行相对顺序与按 `id` 保持的选中项不变、不重复）；搜索以窗口可见性为门控，隐藏清空 query 后不再发请求，挂载用 `isVisible()` 兼容重载。剪贴板打分按 `(rowid, head)` 缓存 `MatchForms`（300 行 debug 冷 7.30ms / 热均 4.22ms），非 ASCII query 跳过拼音匹配档；`SearchItem` 线协议、排序/固定/启动加权/拼音召回不变，`docs/diagnostics.md` 补充分源预算、慢批事件与 `perf search_slow` 字段
 
 ### 诊断

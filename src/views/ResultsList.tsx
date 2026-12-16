@@ -3,7 +3,7 @@
 /// hover 只重渲新旧两行（onHover/onRun/onContext/activeItemRef 均稳定引用，
 /// actions 由父级 useMemo）。key 用条目 id（评审 P2-11）
 import React, { type RefObject } from "react";
-import { Lock, Pin, Search } from "lucide-react";
+import { Loader2, Lock, Pin, Search } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { kindUi, type ItemActions } from "@/plugins/registry";
 import { isPinned, clipRowId, type SearchItem } from "@/plugins/types";
@@ -101,6 +101,8 @@ interface Props {
   items: SearchItem[];
   active: number;
   isVault: boolean;
+  /// 应用索引仍在首扫（#23 warming）：空结果时提示「索引中」而非「开始输入」
+  indexing?: boolean;
   mergeMode: boolean;
   mergeSel: number[];
   /// 滚动容器 ref（父级 query 变化回滚顶部）与 active 行 ref（键盘导航
@@ -121,6 +123,7 @@ export function ResultsList({
   items,
   active,
   isVault,
+  indexing = false,
   mergeMode,
   mergeSel,
   resultsRef,
@@ -146,17 +149,25 @@ export function ResultsList({
           <span className="zap-empty-ico">
             {isVault ? (
               <Lock className="size-5" />
+            ) : indexing ? (
+              <Loader2 className="size-5 animate-spin" />
             ) : (
               <Search className="size-5" />
             )}
           </span>
           <span className="zap-empty-title">
-            {isVault ? "没有匹配的账号" : "开始输入，即时搜索"}
+            {isVault
+              ? "没有匹配的账号"
+              : indexing
+                ? "应用索引中…"
+                : "开始输入，即时搜索"}
           </span>
           <span className="zap-empty-sub">
             {isVault
               ? "换个关键词，或清空后按 Enter 新增账号"
-              : "应用 · 文件 · 窗口 · 剪贴板 · 最近使用"}
+              : indexing
+                ? "首次启动正在扫描开始菜单，稍候即可搜索应用"
+                : "应用 · 文件 · 窗口 · 剪贴板 · 最近使用"}
           </span>
         </div>
       ) : (

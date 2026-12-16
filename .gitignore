@@ -48,6 +48,8 @@ capture.log
 .codebuddy/
 .claude/
 .workbuddy/
+.box-agent/
+.box-agent-scratch/
 *.tsbuildinfo
 
 # 本地凭证与数据库（补漏）

@@ -1,6 +1,7 @@
 pub mod acctparse;
 pub mod appconfig;
 pub mod apps;
+mod appwatch;
 pub mod backup;
 pub mod clipboard;
 pub mod clipimage;

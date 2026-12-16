@@ -47,7 +47,7 @@ pub struct SearchEngine {
     /// 共享连接：剪贴板历史 / vault / appconfig 共用（WAL 下与监听线程的写连接并存）。
     /// 访问一律走 conn() 出口（run_sources 按需传 &Mutex 除外）
     clip: Mutex<Connection>,
-    /// 应用源具体句柄：呼出时 refresh_if_stale 要走具体类型，不经过 trait 对象；
+    /// 应用源具体句柄：索引状态/图标拉取走具体类型，不经过 trait 对象；
     /// 同一 Arc 也注册在 plugins 里，搜索时与其他源一视同仁
     apps: std::sync::Arc<apps::AppsPlugin>,
     /// 最近文件源具体句柄：呼出时节流重扫要走具体类型（同 apps 的理由）
@@ -249,6 +249,11 @@ impl SearchEngine {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect()
+    }
+
+    /// app_index_state 命令后端：warming/ready 与当前条目数（#23）
+    pub fn app_index_state(&self) -> apps::IndexStatus {
+        self.apps.index.status()
     }
 
     /// 工具 Dock 入口清单：按注册序收拢启用插件的 fallback_entry()，附带

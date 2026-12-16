@@ -105,6 +105,27 @@ function AppView() {
   const panelRef = useRef<HTMLDivElement>(null);
   /// 结果滚动容器：query 变化时回滚顶部（见滚动重置 effect 注释）
   const resultsRef = useRef<HTMLDivElement>(null);
+  /// 应用索引就绪态（#23）：warming 时空结果提示「索引中」；转 ready bump
+  /// indexReadyTick 触发搜索 effect 重搜（启动首帧搜索可能早于首扫完成）
+  const [indexWarming, setIndexWarming] = useState(true);
+  const [indexReadyTick, setIndexReadyTick] = useState(0);
+  const indexWarmingRef = useRef(true);
+  const refreshIndexState = useCallback(() => {
+    void invoke<{ state: string; entries: number }>("app_index_state")
+      .then((st) => {
+        if (st.state !== "ready" || !indexWarmingRef.current) return;
+        indexWarmingRef.current = false;
+        setIndexWarming(false);
+        setIndexReadyTick((t) => t + 1);
+      })
+      .catch(() => {
+        // 旧后端/命令不可用：乐观关闭 warming，空态不得永久停在「索引中」
+        if (!indexWarmingRef.current) return;
+        indexWarmingRef.current = false;
+        setIndexWarming(false);
+        setIndexReadyTick((t) => t + 1);
+      });
+  }, []);
   /// #22 流式搜索：items/active 的同步镜像供慢批事件回调读取最新视图；
   /// searchSeqRef 单调分配 requestId；activeReqRef=0 表示无有效主搜索
   /// （隐藏/账号库/已失效），旧回执与旧慢批一律丢弃
@@ -425,6 +446,7 @@ function AppView() {
       resultsRef.current?.scrollTo({ top: 0 });
       setTimeout(() => inputRef.current?.focus(), 30);
       refreshDock();
+      refreshIndexState();
       if (busyRef.current) return;
       if (queryRef.current) return;
       // 首帧先出列表由搜索 effect 负责（不阻塞列表）；Everything 未装时
@@ -446,7 +468,19 @@ function AppView() {
     return () => {
       unlisten.then((f) => f());
     };
-  }, [refreshDock, invalidateMainSearch]);
+  }, [refreshDock, invalidateMainSearch, refreshIndexState]);
+
+  // 挂载即探测一次索引态（面板首次呼出前可能已 ready，避免闪「索引中」）；
+  // 面板可见且仍 warming 时 250ms 轮询，转 ready 即停
+  useEffect(() => {
+    refreshIndexState();
+  }, [refreshIndexState]);
+
+  useEffect(() => {
+    if (!panelVisible || !indexWarming) return;
+    const timer = setInterval(refreshIndexState, 250);
+    return () => clearInterval(timer);
+  }, [panelVisible, indexWarming, refreshIndexState]);
 
   // ---------- 中转站 ----------
   // 视图期间 hold 住面板：拖拽自资源管理器的第一步就把焦点交给了 Explorer，
@@ -526,6 +560,7 @@ function AppView() {
     isVault,
     panelVisible,
     shownTick,
+    indexReadyTick,
     startSearchRequest,
     invalidateMainSearch,
   ]);
@@ -1109,6 +1144,7 @@ function AppView() {
         items={items}
         active={active}
         isVault={isVault}
+        indexing={indexWarming && !isVault}
         mergeMode={merge.mergeMode}
         mergeSel={merge.mergeSel}
         resultsRef={resultsRef}
