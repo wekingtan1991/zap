@@ -111,10 +111,39 @@
 
 .zap-ports-table td {
   padding: 5px 6px;
+  /* 行高固定：虚拟列表按行高算可见窗口（PORT_ROW_H），两边必须一致。
+     box-sizing 显式写死——Tailwind preflight 的全局 border-box 兜底，
+     但这行高度是虚拟列表的算法输入，不能依赖别处的全局样式 */
+  box-sizing: border-box;
+  height: 27px;
   border-bottom: 1px solid var(--zap-w-08);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 虚拟列表占位行：撑出未渲染区域的高度，让滚动条长度与真实行数一致
+   （不撑的话滚动条只按可见行数算，滚不到底） */
+.zap-ports-vspace td {
+  padding: 0;
+  border: none;
+}
+
+/* 分页条：只在多页时出现。贴在表格下方，收窄成一条安静的分隔行 */
+.zap-ports-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 5px 14px 7px;
+  border-top: 1px solid var(--zap-w-08);
+  font-size: 11px;
+  color: var(--zap-fg-mute);
+}
+
+.zap-ports-pageinfo {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .zap-ports-table th:nth-child(1) { width: 58px; }

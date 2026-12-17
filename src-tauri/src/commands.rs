@@ -298,14 +298,29 @@ pub(crate) async fn tool_uuid() -> Result<String, String> {
 
 // ---------- 端口工具域 ----------
 
-/// 列出本地端口占用（默认只 LISTEN）。IP Helper 取表 + 进程查询都压后台线程
+/// 列出本地端口占用（默认只 LISTEN）。IP Helper 取表 + 进程查询都压后台线程。
+///
+/// #26-B 分页：只返回当前页的行 + 过滤后总数。旧协议一次返回全部连接，
+/// onlyListen=false 时本机轻松几千行，前端一次渲染数千行要秒级
 #[tauri::command]
 pub(crate) async fn ports_list(
     filter: Option<u16>,
     only_listen: bool,
-) -> Result<Vec<crate::providers::ports::PortEntry>, String> {
+    // 文本过滤（进程名 / PID / 本地地址）；None/空串 = 不过滤
+    query: Option<String>,
+    // 页大小；None = 后端默认（200）
+    limit: Option<usize>,
+    // 本页起始偏移；None = 0
+    offset: Option<usize>,
+) -> Result<crate::providers::ports::PortPage, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        crate::providers::ports::list_ports(filter, only_listen)
+        crate::providers::ports::list_ports_page(
+            filter,
+            query.as_deref(),
+            only_listen,
+            limit.unwrap_or(crate::providers::ports::DEFAULT_PAGE_ROWS),
+            offset.unwrap_or(0),
+        )
     })
     .await
     .map_err(|e| e.to_string())?

@@ -1,21 +1,28 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowLeft, Network, RefreshCw, TriangleAlert } from "lucide-react";
+import { ArrowLeft, ChevronLeft, ChevronRight, Network, RefreshCw, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useDialogA11y } from "@/hooks/useDialogA11y";
 import { useEscCapture } from "@/hooks/useEscCapture";
 import { PanelHeader, type PanelProps } from "@/plugins/panel";
-import type { PortEntry } from "./types";
+import { PORT_OVERSCAN, PORT_ROW_H, pageCountOf, pageRequest, visibleWindow } from "./paging";
+import type { PortEntry, PortPage } from "./types";
 
 interface Props extends PanelProps {
   /// 从搜索条目带来的初始端口；null = 全量列表
   initialPort: number | null;
 }
 
+/// 单页行数：与后端 DEFAULT_PAGE_ROWS 一致（后端回包后会以它的 limit 为准）
+const DEFAULT_PAGE_SIZE = 200;
+
 /// 端口工作台：取表与结束进程都在后端（IP Helper），前端只管展示与确认。
 /// 刻意不挂 usePanelPaste —— 本面板有 input，而那个 hook 的前提是「面板无
 /// 可编辑元素」（panel.tsx:51-52 明写），挂上会吞掉输入框里的粘贴。
+///
+/// #26-B：onlyListen=false 时本机几千行，旧实现一次取回并渲染 → 秒级卡顿。
+/// 现在后端按页取、前端按视口只渲染可见行（分页 + 虚拟列表两层收口）。
 export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
   const [text, setText] = useState(
     initialPort === null ? "" : String(initialPort),
@@ -23,19 +30,32 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
   const [debounced, setDebounced] = useState(text);
   const [onlyListen, setOnlyListen] = useState(true);
   const [rows, setRows] = useState<PortEntry[]>([]);
+  /** 过滤后的总行数（分页器据此算页数） */
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(0);
+  /**
+   * 页大小：首次用前端默认，后端回包后以 res.limit 为准
+   * （页大小是后端口径，前端不自己另定一套）
+   */
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
   const [confirm, setConfirm] = useState<PortEntry | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const reqSeq = useRef(0);
+  // 虚拟列表状态：滚动位置与视口高度（滚动位置要进 state 才能算窗口）
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(0);
+  const [rowH, setRowH] = useState(PORT_ROW_H);
 
   useDialogA11y(dialogRef, confirm !== null);
   // Esc 互斥：弹窗存活时只取消弹窗，否则退回主面板（VaultDetailView.tsx:133-136）
   useEscCapture(() => setConfirm(null), confirm !== null);
   useEscCapture(onBack, confirm === null);
 
-  // 过滤词防抖：端口走后端 filter，进程名/PID 走前端二次过滤
+  // 过滤词防抖：端口走后端 filter，进程名/PID 走后端 query（都在服务端过滤，
+  // 前端不再拿到全量再筛——那正是几千行卡顿的来源）
   useEffect(() => {
     const timer = setTimeout(() => setDebounced(text), 150);
     return () => clearTimeout(timer);
@@ -52,48 +72,103 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
     const seq = ++reqSeq.current;
     setLoading(true);
     try {
-      const list = await invoke<PortEntry[]>("ports_list", {
+      const t = debounced.trim();
+      const req = pageRequest(page, pageSize);
+      const res = await invoke<PortPage>("ports_list", {
         filter: filterPort,
         onlyListen,
+        query: filterPort === null && t ? t : null,
+        limit: req.limit,
+        offset: req.offset,
       });
       if (seq !== reqSeq.current) return;
-      setRows(list);
+      setRows(res.rows);
+      setTotal(res.total);
+      // 页大小以后端口径为准（前端默认只是首次请求的猜测值）
+      if (res.limit && res.limit !== pageSize) setPageSize(res.limit);
       setErr("");
+      // 后端把越界偏移收敛到末页（翻页竞态/过滤后行数变少）：跟回真实页号，
+      // 否则页码与内容对不上
+      if (res.offset !== req.offset) {
+        setPage(Math.floor(res.offset / (res.limit || pageSize)));
+      }
     } catch (e) {
       if (seq !== reqSeq.current) return;
       setErr(String(e));
       setRows([]);
+      setTotal(0);
     } finally {
       if (seq === reqSeq.current) setLoading(false);
     }
-  }, [filterPort, onlyListen]);
+  }, [debounced, filterPort, onlyListen, page, pageSize]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  const shown = useMemo(() => {
-    const t = debounced.trim().toLowerCase();
-    if (!t || filterPort !== null) return rows;
-    return rows.filter(
-      (r) =>
-        r.processName.toLowerCase().includes(t) ||
-        String(r.pid).includes(t) ||
-        r.localAddr.toLowerCase().includes(t),
-    );
-  }, [rows, debounced, filterPort]);
+  // 过滤条件变了回到第一页：过滤后的结果集与旧页号无对应关系
+  const changeFilter = useCallback((v: string) => {
+    setText(v);
+    setPage(0);
+  }, []);
+  const changeOnlyListen = useCallback((v: boolean) => {
+    setOnlyListen(v);
+    setPage(0);
+  }, []);
 
-  // 吸附态由真实滚动位置驱动，类名直接挂 DOM：滚动是高频事件，每次
-  // setState 都会拖着整张表重渲。行数变化时重新同步一次，避免空态切回
-  // 表格后残留旧的 is-scrolled。
+  // 滚动：位置进 state（虚拟窗口要按它算可见行），吸附态类名直接挂 DOM
+  // （不进 state——否则每次滚动都拖着整张表重渲）
   useEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
-    const sync = () => el.classList.toggle("is-scrolled", el.scrollTop > 0);
+    const sync = () => {
+      el.classList.toggle("is-scrolled", el.scrollTop > 0);
+      setScrollTop(el.scrollTop);
+    };
     sync();
     el.addEventListener("scroll", sync, { passive: true });
-    return () => el.removeEventListener("scroll", sync);
-  }, [shown.length]);
+    setViewportH(el.clientHeight);
+    const ro = new ResizeObserver(() => setViewportH(el.clientHeight));
+    ro.observe(el);
+    return () => {
+      el.removeEventListener("scroll", sync);
+      ro.disconnect();
+    };
+  }, []);
+
+  // 行数变化时重新同步一次吸附类名：空态切回表格后不该残留旧的 is-scrolled
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (el) el.classList.toggle("is-scrolled", el.scrollTop > 0);
+  }, [rows.length]);
+
+  // 翻页后回到顶部：否则滚动位置停在上一页的偏移，新页只渲染尾部行、
+  // 顶部留一大片空白（页内容与滚动位置对不上）
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (el) el.scrollTop = 0;
+    setScrollTop(0);
+  }, [page]);
+
+  // 行高实测校正：字体与缩放会让硬编码的行高漂，首帧后按真实行高改一次
+  useLayoutEffect(() => {
+    const tr = bodyRef.current?.querySelector<HTMLTableRowElement>(
+      "tbody tr[data-row]",
+    );
+    const h = tr?.getBoundingClientRect().height;
+    if (h && h > 0) {
+      setRowH((prev) => (Math.abs(prev - h) > 0.5 ? h : prev));
+    }
+  }, [rows]);
+
+  // 可见行窗口：只渲染视口内的行，上下文外多渲染几行防露白
+  const win = useMemo(
+    () => visibleWindow(scrollTop, viewportH, rowH, rows.length, PORT_OVERSCAN),
+    [scrollTop, viewportH, rowH, rows.length],
+  );
+  const visible = useMemo(() => rows.slice(win.start, win.end), [rows, win]);
+
+  const pageCount = pageCountOf(total, pageSize);
 
   const doKill = useCallback(
     async (row: PortEntry) => {
@@ -120,13 +195,13 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
       <PanelHeader icon={<Network className="size-4" />} tag="端口查询">
         {!err && (
           <span className="zap-ports-count">
-            {loading ? "查询中…" : `共 ${shown.length} 条`}
+            {loading ? "查询中…" : `共 ${total} 条`}
           </span>
         )}
         <input
           className="zap-ports-filter"
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => changeFilter(e.target.value)}
           placeholder="端口 / 进程名 / PID"
           aria-label="过滤端口或进程"
         />
@@ -134,7 +209,7 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
           <input
             type="checkbox"
             checked={onlyListen}
-            onChange={(e) => setOnlyListen(e.target.checked)}
+            onChange={(e) => changeOnlyListen(e.target.checked)}
           />
           只看监听
         </label>
@@ -167,9 +242,9 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
                 : `端口表读取失败：${err}`}
             </span>
           </div>
-        ) : loading ? (
+        ) : loading && rows.length === 0 ? (
           <div className="zap-ports-empty">正在查询端口占用…</div>
-        ) : shown.length === 0 ? (
+        ) : rows.length === 0 ? (
           <div className="zap-ports-empty">
             {filterPort !== null ? (
               <>
@@ -200,9 +275,16 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
               </tr>
             </thead>
             <tbody>
-              {shown.map((r) => (
+              {/* 虚拟列表占位行：撑出未渲染区域的高度，滚动条长度与真实行数一致 */}
+              {win.topPad > 0 && (
+                <tr className="zap-ports-vspace" aria-hidden>
+                  <td colSpan={7} style={{ height: win.topPad }} />
+                </tr>
+              )}
+              {visible.map((r) => (
                 <tr
                   key={`${r.port}:${r.pid}`}
+                  data-row
                   className={
                     initialPort === r.port ? "zap-ports-hit" : undefined
                   }
@@ -238,10 +320,44 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
                   </td>
                 </tr>
               ))}
+              {win.bottomPad > 0 && (
+                <tr className="zap-ports-vspace" aria-hidden>
+                  <td colSpan={7} style={{ height: win.bottomPad }} />
+                </tr>
+              )}
             </tbody>
           </table>
         )}
       </div>
+
+      {/* 分页条：只在多页时出现（单页不占面板高度） */}
+      {pageCount > 1 && (
+        <div className="zap-ports-pager">
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={page <= 0 || loading}
+            onClick={() => setPage((p) => Math.max(0, p - 1))}
+            aria-label="上一页"
+          >
+            <ChevronLeft className="size-3.5" />
+            上一页
+          </Button>
+          <span className="zap-ports-pageinfo">
+            第 {page + 1}/{pageCount} 页 · 共 {total} 条
+          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={page + 1 >= pageCount || loading}
+            onClick={() => setPage((p) => p + 1)}
+            aria-label="下一页"
+          >
+            下一页
+            <ChevronRight className="size-3.5" />
+          </Button>
+        </div>
+      )}
 
       {confirm && (
         <div
