@@ -42,18 +42,167 @@ impl CopyColumn {
     }
 }
 
-/// username / url_copy / notes 三分支的同构实现：
-/// 查列 → 抑制剪贴板历史 → 受保护复制 → 刷最近使用 → 反馈。
+/// username / url_copy / notes 三分支的同构读取（#25 锁内纪律）：
+/// 锁内只查出列值，抑制剪贴板历史、受保护复制与刷最近使用都在锁外。
 /// 用户名与密码成对泄露才是完整凭证（评审 P1-13），备注可能含敏感信息，
 /// 三者都走与密码相同的受保护通道。
-fn copy_column(conn: &Connection, id: i64, col: CopyColumn) -> Result<String, String> {
-    let value: String = conn
-        .query_row(col.sql(), params![id], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    clipboard::begin_self_copy();
-    copy_text_private(&value)?;
+fn read_col(conn: &Connection, id: i64, col: CopyColumn) -> Result<String, String> {
+    conn.query_row(col.sql(), params![id], |r| r.get(0))
+        .map_err(|e| e.to_string())
+}
+
+/// 锁外执行的动作产物（#25 锁内纪律）
+///
+/// 锁内阶段只取字段或密文（纯 DB 点查），DPAPI 解密与剪贴板复制在锁外做：
+/// 剪贴板写入退避最长约 370ms，锁内做会把共享连接按住 370ms，期间搜索与
+/// 其它点击全部排队（#20 记录的「点了没反应」）。
+#[derive(Debug)]
+pub enum Prepared {
+    /// 用户名/网址/备注明文值 + 反馈标签
+    Value { value: String, label: &'static str },
+    /// 密码密文（锁外解密 + 受保护复制 + 延时清空）
+    Password { enc: String },
+    /// TOTP 密钥密文（锁外解密 + 出码 + 复制）
+    TotpCopy { enc: String },
+    /// TOTP 密钥密文（锁外解密 + 只出码不复制）
+    TotpShow { enc: String },
+    /// 密码密文（锁外解密，只展示）
+    Reveal { enc: String },
+}
+
+/// 锁外阶段的产出：回给前端的文案 + 后续动作标记
+#[derive(Debug)]
+pub struct Outcome {
+    /// 回给前端的反馈文案（显式查看与出码时是内容本身）
+    pub message: String,
+    /// 是否要刷「最近使用」排序（复制类要，出码与显式查看不要）
+    pub bump: bool,
+    /// 密码延时清空用的明文（清空由调用方在 bump 之后触发，保持旧实现的顺序）
+    pub clear_plain: Option<String>,
+}
+
+/// 动作是否走锁外两段式（复制与解密类）；写类与未知动作留在锁内
+pub fn is_two_phase(action: &str) -> bool {
+    matches!(
+        action,
+        "username" | "url_copy" | "notes" | "password" | "totp" | "totp_copy" | "reveal"
+    )
+}
+
+/// 锁内阶段：只做纯 DB 读。未知动作在此拒绝（文案与旧 action() 一致）
+pub fn prepare(conn: &Connection, id: i64, action: &str) -> Result<Prepared, String> {
+    match action {
+        "username" => Ok(Prepared::Value {
+            value: read_col(conn, id, CopyColumn::Username)?,
+            label: CopyColumn::Username.label(),
+        }),
+        "url_copy" => Ok(Prepared::Value {
+            value: read_col(conn, id, CopyColumn::Url)?,
+            label: CopyColumn::Url.label(),
+        }),
+        "notes" => Ok(Prepared::Value {
+            value: read_col(conn, id, CopyColumn::Notes)?,
+            label: CopyColumn::Notes.label(),
+        }),
+        "password" => Ok(Prepared::Password {
+            enc: read_password_enc(conn, id)?,
+        }),
+        "totp" => Ok(Prepared::TotpShow {
+            enc: read_totp_enc(conn, id)?,
+        }),
+        "totp_copy" => Ok(Prepared::TotpCopy {
+            enc: read_totp_enc(conn, id)?,
+        }),
+        "reveal" => Ok(Prepared::Reveal {
+            enc: read_password_enc(conn, id)?,
+        }),
+        _ => Err("未知操作".into()),
+    }
+}
+
+/// 锁外阶段：解密与剪贴板复制（不持连接锁）
+pub fn execute(p: Prepared, pwd_clear_secs: i64) -> Result<Outcome, String> {
+    match p {
+        Prepared::Value { value, label } => {
+            clipboard::begin_self_copy();
+            copy_text_private(&value)?;
+            Ok(Outcome {
+                message: format!("{label}已复制"),
+                bump: true,
+                clear_plain: None,
+            })
+        }
+        Prepared::Password { enc } => {
+            let plain = dpapi::decrypt(&enc)?;
+            clipboard::begin_self_copy();
+            copy_text_private(&plain)?;
+            Ok(Outcome {
+                message: password_feedback(pwd_clear_secs),
+                bump: true,
+                clear_plain: Some(plain),
+            })
+        }
+        Prepared::TotpCopy { enc } => {
+            let code = totp_code(&enc)?;
+            clipboard::begin_self_copy();
+            copy_text_private(&code)?;
+            Ok(Outcome {
+                message: "验证码已复制".into(),
+                bump: true,
+                clear_plain: None,
+            })
+        }
+        Prepared::TotpShow { enc } => {
+            let code = totp_code(&enc)?;
+            Ok(Outcome {
+                message: code,
+                bump: false,
+                clear_plain: None,
+            })
+        }
+        Prepared::Reveal { enc } => {
+            let plain = dpapi::decrypt(&enc)?;
+            Ok(Outcome {
+                message: plain,
+                bump: false,
+                clear_plain: None,
+            })
+        }
+    }
+}
+
+/// 密码密文读取（锁内）：只取密文，解密在锁外
+fn read_password_enc(conn: &Connection, id: i64) -> Result<String, String> {
+    conn.query_row(
+        "SELECT password_enc FROM accounts WHERE id=?1",
+        params![id],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// TOTP 密钥密文读取（锁内）：只取密文，解密与出码在锁外
+fn read_totp_enc(conn: &Connection, id: i64) -> Result<String, String> {
+    conn.query_row(
+        "SELECT totp_enc FROM accounts WHERE id=?1",
+        params![id],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// TOTP 出码：密文 → 明文密钥 → 当前码（未配置时统一报错）
+fn totp_code(enc: &str) -> Result<String, String> {
+    let secret = totp_plain(enc)?;
+    if secret.is_empty() {
+        return Err("该账号未配置 TOTP".into());
+    }
+    totp::current_code(&secret)
+}
+
+/// 刷「最近使用」排序（复制类动作做，未置顶条目自然前移）
+pub fn bump_used(conn: &Connection, id: i64) {
     bump(conn, id);
-    Ok(format!("{}已复制", col.label()))
 }
 
 /// 密码复制反馈文案：抽出成纯函数，便于单测锁住 0 / >0 两条分叉。
@@ -63,36 +212,6 @@ fn password_feedback(pwd_clear_secs: i64) -> String {
     } else {
         "密码已复制".into()
     }
-}
-
-/// 密码复制：DPAPI 解密 → 受保护复制 → 延时清空。
-/// 复制完成后立刻取序列号，清空时序列号未变才清（不覆盖用户的新复制）。
-fn copy_password(conn: &Connection, id: i64, pwd_clear_secs: i64) -> Result<String, String> {
-    let enc: String = conn
-        .query_row(
-            "SELECT password_enc FROM accounts WHERE id=?1",
-            params![id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let plain = dpapi::decrypt(&enc)?;
-    clipboard::begin_self_copy();
-    copy_text_private(&plain)?;
-    bump(conn, id);
-    schedule_clear(plain, clipboard_seq(), pwd_clear_secs);
-    Ok(password_feedback(pwd_clear_secs))
-}
-
-/// 显式查看：返回解密后的密码明文（前端只做一次性展示）
-fn reveal_password(conn: &Connection, id: i64) -> Result<String, String> {
-    let enc: String = conn
-        .query_row(
-            "SELECT password_enc FROM accounts WHERE id=?1",
-            params![id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    dpapi::decrypt(&enc)
 }
 
 /// 返回网址本身：前端「打开网址」流拿它作 open_item 的 target
@@ -105,31 +224,6 @@ fn read_url(conn: &Connection, id: i64) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     bump(conn, id);
     Ok(url)
-}
-
-/// 当前验证码（展示与复制共用）：未配置 TOTP 时统一报错
-fn current_totp(conn: &Connection, id: i64) -> Result<String, String> {
-    let enc: String = conn
-        .query_row(
-            "SELECT totp_enc FROM accounts WHERE id=?1",
-            params![id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let secret = totp_plain(&enc)?;
-    if secret.is_empty() {
-        return Err("该账号未配置 TOTP".into());
-    }
-    totp::current_code(&secret)
-}
-
-/// 复制当前验证码：排除剪贴板历史与云同步；验证码 ≤30s 自过期，不做延时清空
-fn copy_totp(conn: &Connection, id: i64) -> Result<String, String> {
-    let code = current_totp(conn, id)?;
-    clipboard::begin_self_copy();
-    copy_text_private(&code)?;
-    bump(conn, id);
-    Ok("验证码已复制".into())
 }
 
 fn toggle_pin(conn: &Connection, id: i64) -> Result<String, String> {
@@ -164,21 +258,32 @@ fn delete_account(conn: &Connection, id: i64) -> Result<String, String> {
 }
 
 /// 动作分发。复制动作统一抑制剪贴板历史；密码只在显式查看时返回明文。
+///
+/// #25 锁内纪律：复制与解密类动作走两段式（prepare 锁内取字段或密文 →
+/// execute 锁外解密与复制 → bump 短锁刷排序）。此入口把两段合成一步执行，
+/// 供既有单测与仍在锁内的调用方使用；生产路径（engine facade）分两段调用，
+/// 剪贴板重试不再占着共享连接。
 pub fn action(
     conn: &Connection,
     id: i64,
     action: &str,
     pwd_clear_secs: i64,
 ) -> Result<String, String> {
+    if is_two_phase(action) {
+        let prepared = prepare(conn, id, action)?;
+        let outcome = execute(prepared, pwd_clear_secs)?;
+        if outcome.bump {
+            bump(conn, id);
+        }
+        if let Some(plain) = outcome.clear_plain {
+            // 延时清空：复制完成后立刻取序列号，清空时序列号未变才清
+            // （不覆盖用户的新复制），顺序与旧实现一致
+            schedule_clear(plain, clipboard_seq(), pwd_clear_secs);
+        }
+        return Ok(outcome.message);
+    }
     match action {
-        "username" => copy_column(conn, id, CopyColumn::Username),
-        "password" => copy_password(conn, id, pwd_clear_secs),
         "url" => read_url(conn, id),
-        "url_copy" => copy_column(conn, id, CopyColumn::Url),
-        "notes" => copy_column(conn, id, CopyColumn::Notes),
-        "reveal" => reveal_password(conn, id),
-        "totp" => current_totp(conn, id),
-        "totp_copy" => copy_totp(conn, id),
         "pin" => toggle_pin(conn, id),
         "delete" => delete_account(conn, id),
         _ => Err("未知操作".into()),

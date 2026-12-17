@@ -22,6 +22,10 @@ pub use super::acctparse::{ParsedAccount, parse_blob};
 // crud_tests 里的 super::action 路径保持零改动
 mod actions;
 pub use actions::action;
+// #25 锁内纪律：复制与解密类动作两段式——锁内只取字段或密文，
+// 锁外解密与剪贴板复制。facade 按 prepare → execute → bump 三步编排，
+// 剪贴板重试（最长约 370ms）不再占着共享连接
+pub use actions::{Outcome, Prepared, bump_used, execute, is_two_phase, prepare};
 
 /// vault 密码明文集缓存（评审 P1-09）：watcher 入库前比对的内存镜像。
 /// 惰性构建（首次比对时全量解密一次，之后 O(1) 命中查询），任何 vault
@@ -150,7 +154,9 @@ pub fn burn_window_active() -> bool {
 ///
 /// Windows 上 OpenClipboard 可能被其他窗口短暂占用（IM/浏览器常驻监听），
 /// arboard 自带 5×5ms 重试窗口太窄，这里 6 次递进重试（合计约 4.2s）并全程落盘日志。
-fn schedule_clear(password: String, seq: u32, secs: i64) {
+/// 密码焚除：复制后延时清空剪贴板（#25：pub(crate) 以便 facade 在两段式的
+/// 最后一步按旧顺序触发：bump 之后取序列号、再清空）
+pub(crate) fn schedule_clear(password: String, seq: u32, secs: i64) {
     if secs <= 0 {
         super::diag::log("焚除未启用（pwd_clear_secs<=0）");
         return;
@@ -201,13 +207,14 @@ fn schedule_clear(password: String, seq: u32, secs: i64) {
 }
 
 /// 当前剪贴板序列号：任何剪贴板变更都会使其递增，用于"内容是否还是我们复制的那一份"判定
+/// 剪贴板序列号（#25：pub(crate) 以便 facade 在两段式最后一步取）
 #[cfg(windows)]
-fn clipboard_seq() -> u32 {
+pub(crate) fn clipboard_seq() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
 #[cfg(not(windows))]
-fn clipboard_seq() -> u32 {
+pub(crate) fn clipboard_seq() -> u32 {
     0
 }
 
@@ -978,5 +985,52 @@ mod crud_tests {
         // 不跳过模式：全量追加（原测试口径）
         let (n, skipped) = backup_restore(&conn, entries, false).unwrap();
         assert_eq!((n, skipped), (5, 0));
+    }
+
+    /// #25 锁纪律回归：锁内阶段只取密文，不解密。
+    /// 解密与剪贴板复制都在锁外——DPAPI 与 370ms 退避进锁内就是共享连接被占的来源
+    #[test]
+    fn 锁内阶段只取密文不解密() {
+        let conn = mem_db();
+        add(&conn, "站点", "user", "secret-pw", "https://a.com", "", "").unwrap();
+        let prepared = super::actions::prepare(&conn, 1, "password").unwrap();
+        match prepared {
+            super::actions::Prepared::Password { enc } => {
+                assert_ne!(enc, "secret-pw", "锁内阶段不该拿到明文");
+                assert_eq!(
+                    dpapi::decrypt(&enc).unwrap(),
+                    "secret-pw",
+                    "锁外解密仍应得到明文"
+                );
+            }
+            _ => panic!("password 动作应产出密文产物"),
+        }
+    }
+
+    /// #25 锁纪律回归：未知动作在锁内阶段即被拒（文案与旧分派一致）
+    #[test]
+    fn 未知动作在锁内阶段被拒() {
+        let conn = mem_db();
+        assert_eq!(
+            super::actions::prepare(&conn, 1, "nope").unwrap_err(),
+            "未知操作"
+        );
+    }
+
+    /// #25 锁纪律回归：锁外阶段的解密分支拿不到连接——execute 的签名里就没有
+    /// &Connection，类型层面保证它不可能在持锁时跑
+    #[test]
+    fn 锁外阶段解密不碰数据库() {
+        let conn = mem_db();
+        add(&conn, "站点", "user", "secret-pw", "https://a.com", "", "").unwrap();
+        let enc: String = conn
+            .query_row("SELECT password_enc FROM accounts WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let outcome = super::actions::execute(super::actions::Prepared::Reveal { enc }, 0).unwrap();
+        assert_eq!(outcome.message, "secret-pw", "显式查看回传明文");
+        assert!(!outcome.bump, "显式查看不刷最近使用");
+        assert!(outcome.clear_plain.is_none(), "显式查看不触发延时清空");
     }
 }

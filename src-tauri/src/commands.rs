@@ -608,12 +608,23 @@ pub(crate) async fn clipimg_export(
     })?
 }
 
-/// 搜索捷径清单（设置页「搜索捷径」分区）：纯缓存读，无库访问
+/// 搜索捷径清单（设置页「搜索捷径」分区）：纯缓存读，无库访问（#25 实读：RwLock 读 + Arc 克隆，不碰 DB 也不抢连接锁）
+/// （#25 补注：实现是内存缓存读，不碰 DB 也就不抢连接锁——异步化只为与同层
+/// 命令保持同一形状，不宣称修了 DB 争用）
+///
+/// #25：异步化是按 issue 要求把命令移出主线程的预防性改动，不是修 DB 争用
+/// （issue 原文「同步 DB 读改」与实现不符，此处按实读记录）。
+/// 入参从 State 换成 AppHandle：Tauri 的 async 命令带引用入参必须返回 Result，
+/// 而前端按 `invoke<Shortcut[]>` 期望裸数组；换 AppHandle 后入参无引用，
+/// 线协议（无参调用 + 数组返回）不变，前端零改动。
 #[tauri::command]
-pub(crate) fn shortcuts_list(
-    state: tauri::State<AppState>,
-) -> Vec<crate::providers::shortcuts::Shortcut> {
-    state.engine.shortcuts_list()
+pub(crate) async fn shortcuts_list(app: AppHandle) -> Vec<crate::providers::shortcuts::Shortcut> {
+    let engine = app.state::<AppState>().engine.clone();
+    // panic=abort 下阻塞线程的 panic 直接终止进程，JoinError 实际不可达；
+    // 万一发生（debug 构建）返回空清单，不让设置页跟着崩
+    tauri::async_runtime::spawn_blocking(move || engine.shortcuts_list())
+        .await
+        .unwrap_or_default()
 }
 
 /// 整单保存搜索捷径：校验 + 写库 + 热替换搜索缓存（写库走线程池）
@@ -774,10 +785,22 @@ pub(crate) async fn everything_setup(app: AppHandle) -> Result<String, String> {
 // open_stage_panel / quick_paste_latest / handle_stage_drop / foreground 系
 // 已拆至 panel.rs（P1-17 步 3）
 
+/// 打开搜索结果条目（#25：主线程零阻塞）
+///
+/// 原为同步命令——ShellExecute（opener）、窗口激活的 SendMessage、剪贴板点查
+/// （要抢共享连接锁）全压在主线程消息泵上。共享连接被大图入库或账号库复制
+/// 占住时，点击只能排队，表现为「点了没反应」（#20 记录的卡死体感之一）。
+/// 现改为 async + 阻塞线程池：主线程只做 IPC 调度，实际动作在后台线程完成。
+/// 返回值与错误文案不变——前端 toast 路径不变
 #[tauri::command]
-pub(crate) fn open_item(app: AppHandle, item: SearchItem) -> Result<(), String> {
-    // 剪贴板「选中即粘贴」在后台线程完成焦点交还与按键注入：open_item 在主线程，
-    // 粘贴前的等待（焦点回落最长 ~600ms）不能压在这里
+pub(crate) async fn open_item(app: AppHandle, item: SearchItem) -> Result<(), String> {
+    blocking!({ open_item_blocking(app, item) })?
+}
+
+/// open_item 的实际动作：跑在阻塞线程池，与原同步实现逐分支等价
+fn open_item_blocking(app: AppHandle, item: SearchItem) -> Result<(), String> {
+    // 剪贴板「选中即粘贴」在后台线程完成焦点交还与按键注入：open_item 本身已在
+    // 后台线程，粘贴前的等待（焦点回落最长 ~600ms）不占主线程消息泵
     let mut paste_started = false;
     let result = match item.kind.as_str() {
         "app" | "recent" | "file" | "folder" | "stage" => {

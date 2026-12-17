@@ -63,6 +63,63 @@ pub struct SearchEngine {
     in_flight: Vec<Arc<AtomicBool>>,
 }
 
+/// 等共享连接锁的告警阈值（ms，#25）：超过即说明连接被长事务占住，
+/// 期间的搜索与点击全部排队。取 50ms——点查本身是毫秒级 PK 探查，
+/// 正常路径远低于此值
+const LOCK_WAIT_WARN_MS: f64 = 50.0;
+/// 持有共享连接的告警阈值（ms，#25）：超过即说明有人在锁内做了不该做的事
+/// （剪贴板重试、DPAPI、文件 IO、备份写批）。账号库复制已改两段式，
+/// 此阈值是那条纪律的守门人——再有人把慢操作塞回锁内，这里会响
+const LOCK_HOLD_WARN_MS: f64 = 200.0;
+
+/// 共享连接的锁守卫（#25）：等锁时长在构造时记，持有时长在析构时记。
+/// Deref 到 Connection——全部既有调用点（`&conn` 传参、method 调用、
+/// `drop(conn)`）无需改动，锁纪律只在这一处收口
+pub(crate) struct ClipGuard<'a> {
+    guard: std::sync::MutexGuard<'a, Connection>,
+    waited_ms: f64,
+    acquired_at: Instant,
+}
+
+impl<'a> ClipGuard<'a> {
+    fn new(guard: std::sync::MutexGuard<'a, Connection>, waited_ms: f64) -> Self {
+        Self {
+            guard,
+            waited_ms,
+            acquired_at: Instant::now(),
+        }
+    }
+
+    /// 本次等锁耗时（ms）：调用方可与自身耗时一起记 perf 行
+    pub(crate) fn waited_ms(&self) -> f64 {
+        self.waited_ms
+    }
+}
+
+impl std::ops::Deref for ClipGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.guard
+    }
+}
+
+impl Drop for ClipGuard<'_> {
+    fn drop(&mut self) {
+        let hold_ms = ms(self.acquired_at.elapsed());
+        if lock_warn(self.waited_ms, hold_ms) {
+            diag::log_warn(&format!(
+                "clip_lock\twait_ms={:.2}\thold_ms={:.2}",
+                self.waited_ms, hold_ms
+            ));
+        }
+    }
+}
+
+/// 锁告警判据（纯函数，便于单测锁定阈值语义）
+fn lock_warn(wait_ms: f64, hold_ms: f64) -> bool {
+    wait_ms >= LOCK_WAIT_WARN_MS || hold_ms >= LOCK_HOLD_WARN_MS
+}
+
 impl SearchEngine {
     pub fn new(db_path: &Path) -> Self {
         // 坏库软着陆（open_db_resilient 隔离重建）；走到 panic 只剩磁盘/权限级
@@ -146,8 +203,15 @@ impl SearchEngine {
 
     /// 共享连接锁统一出口：毒化口径（panic="abort" 下 poisoning 不可达，expect
     /// 属防御性写法——评审记录）收敛单处，改口径只动这里
-    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.clip.lock().expect("clip db poisoned")
+    ///
+    /// #25：返回带计时的守卫——等锁时长在拿到锁时记，持有时长在释放时记，
+    /// 任一超阈值落一行 `[W] clip_lock` warn。共享连接是搜索/点击/账号库共用的
+    /// 单把锁：谁占着它多久，直接决定「点了没反应」还是「立刻响应」。
+    /// 此前只有搜索与呼出路径（#21）记了等待时长，命令层没有现场可查。
+    pub(crate) fn conn(&self) -> ClipGuard<'_> {
+        let at = Instant::now();
+        let guard = self.clip.lock().expect("clip db poisoned");
+        ClipGuard::new(guard, ms(at.elapsed()))
     }
 
     /// 兼容旧前端（无 requestId）：收齐所有已调度源后返回，不拆快慢批、不发事件
@@ -169,9 +233,9 @@ impl SearchEngine {
         let q = query.trim();
         if q.is_empty() {
             // 呼出路径同样在共享连接锁内组装，锁等待/持有一并计时（#21）
-            let lock_at = Instant::now();
+            // 等锁时长取自锁守卫自身（#25 守卫统一计时，不再另起一处 stopwatch）
             let conn = self.conn();
-            let clip_wait_ms = ms(lock_at.elapsed());
+            let clip_wait_ms = conn.waited_ms();
             let hold_at = Instant::now();
             let mut items = assemble_opening(&self.plugins, &conn);
             // 空面板即启动台：最近剪贴板之后附最常用应用（frecency，仅真实
@@ -1510,5 +1574,55 @@ mod plugin_tests {
         assert_eq!(late.run_ms, 5.0, "快批日志记其预算而非真实耗时");
         let ontime = outcome.sources.iter().find(|s| s.id == "ontime").unwrap();
         assert!(ontime.run_ms >= 200.0);
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// #25 锁纪律回归一：告警判据是纯函数——等待或持有任一超阈值才响。
+    /// 阈值以下的锁抖动不刷日志，否则长会话里全是噪音、真正的占用反而看不见
+    #[test]
+    fn 锁告警判据按阈值分叉() {
+        assert!(!lock_warn(1.0, 1.0), "正常抖动不告警");
+        assert!(lock_warn(LOCK_WAIT_WARN_MS, 0.0), "等锁超阈值要告警");
+        assert!(lock_warn(0.0, LOCK_HOLD_WARN_MS), "持锁超阈值要告警");
+    }
+
+    /// #25 锁纪律回归二：等锁时长必须被真的计到（此前命令层完全没有现场可查）。
+    /// 另一个线程持锁 120ms，本线程拿到锁时的等待时长应被记下
+    #[test]
+    fn 等锁时长被计时() {
+        let m = std::sync::Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+        let held = m.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let m2 = std::sync::Arc::clone(&m);
+        std::thread::spawn(move || {
+            let at = Instant::now();
+            let guard = m2.lock().unwrap();
+            let cg = ClipGuard::new(guard, ms(at.elapsed()));
+            tx.send(cg.waited_ms()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        drop(held);
+        let waited = rx.recv().unwrap();
+        assert!(waited >= 100.0, "等锁时长应被计到：{waited}ms");
+    }
+
+    /// #25 锁纪律回归三：守卫 Deref 到 Connection——全部既有调用点
+    /// （&conn 传参、method 调用、drop(conn)）都靠这条契约，改动即断
+    #[test]
+    fn 锁守卫可直接当连接用() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(a)").unwrap();
+        let m = Mutex::new(conn);
+        let guard = ClipGuard::new(m.lock().unwrap(), 0.0);
+        guard.execute_batch("INSERT INTO t VALUES(1)").unwrap();
+        let n: i64 = guard
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "守卫应把方法调用透传到连接");
     }
 }
