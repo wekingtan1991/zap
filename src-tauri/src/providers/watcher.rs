@@ -197,11 +197,24 @@ pub fn spawn_watcher(db_path: PathBuf) {
                             ));
                             return CallbackResult::Next;
                         }
-                        let _ = self.img_tx.try_send(ImageTask {
-                            rgba: img.bytes.into_owned(),
-                            width,
-                            height,
-                        });
+                        // 队列满 = 风暴下丢图（静默优于阻塞监听），但要留痕：
+                        // 否则「截图没进历史」这类问题在日志里完全看不见
+                        if self
+                            .img_tx
+                            .try_send(ImageTask {
+                                rgba: img.bytes.into_owned(),
+                                width,
+                                height,
+                            })
+                            .is_err()
+                        {
+                            super::diag::log_warn("clip\t图片队列满，丢弃一张");
+                        }
+                    } else {
+                        // 既无文本也无图（剪贴板被别的应用占着/内容不可读）：
+                        // 这是常见瞬态，用普通行留痕即可——排查「截图没进历史」
+                        // 时能看出是读不到剪贴板，而不是入库被拒
+                        super::diag::log("clip\t剪贴板既无文本也无图");
                     }
                     CallbackResult::Next
                 }
@@ -287,6 +300,15 @@ mod tests {
         let items = super::super::clipimage::search_recent(&conn, 10);
         assert_eq!(items.len(), 1, "worker 应把队列里的图片入库");
         assert!(items[0].2.id.starts_with("clipimg:"));
+        // #26-A：入库即外置——全图字节落内容寻址文件，库里只留索引
+        let path: String = conn
+            .query_row("SELECT path FROM clipboard_images WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!path.is_empty(), "外置模式下应有文件路径");
+        let files = crate::providers::clipstore::ImageStore::new(&dir);
+        assert!(files.exists(&path), "图片文件应落盘");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -192,7 +192,7 @@ pub fn store(
     // 冲突分支（同图重抄）只刷时间；若旧行还内嵌（path=''）而这次是外置，
     // 顺手把旧行也切到外置——迁移前抄过的图再抄一次就完成外置。
     // 写冲突退避重试（#26-A）：后台入库线程等得起，别把截图丢掉
-    let rowid: i64 = super::db::write_retry(|| {
+    let inserted: rusqlite::Result<i64> = super::db::write_retry(|| {
         conn.query_row(
             "INSERT INTO clipboard_images(sha256, width, height, size, data, thumb, created_at, path)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -206,8 +206,19 @@ pub fn store(
             params![hash, width, height, png_bytes, data, thumb, now, path],
             |r| r.get(0),
         )
-    })
-    .ok()?;
+    });
+    let rowid = match inserted {
+        Ok(id) => id,
+        Err(e) => {
+            // 入库失败此前是静默的（.ok()? 直接吞掉）：截图丢了没有任何线索。
+            // 留一行诊断——尺寸与哈希前缀够定位，不含图片内容
+            super::diag::log_warn(&format!(
+                "clipimg\t图片入库失败\t{width}×{height}\tsha={}\t{e}",
+                &hash[..8.min(hash.len())]
+            ));
+            return None;
+        }
+    };
     // 与文本表同规则：保留条数淘汰 + 字节预算淘汰，固定条目豁免
     evict(conn, store);
     Some((rowid, width, height))
