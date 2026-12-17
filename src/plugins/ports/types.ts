@@ -14,6 +14,18 @@ export interface PortEntry {
   protected: boolean;
 }
 
+/// 后端 providers/ports.rs::PortPage 的线协议镜像（#26-B 分页）
+export interface PortPage {
+  /** 本页的行 */
+  rows: PortEntry[];
+  /** 过滤后的总行数（据此算页数） */
+  total: number;
+  /** 本页起始偏移（后端会把越界偏移收敛到末页） */
+  offset: number;
+  /** 实际生效的页大小 */
+  limit: number;
+}
+
 /// 端口条目的 target 语义："all" = 全量列表，数字串 = 工作台初始过滤端口。
 /// 纯函数，供 App 装配视图与单测锁定契约。
 export function initialPortOf(target: string): number | null {

@@ -4,10 +4,18 @@
 //!
 //! 取表与进程查询都是阻塞调用，调用方必须走 spawn_blocking（见 commands.rs blocking!）。
 //! 日志只写端口/PID/错误码，不落进程路径——路径属本机敏感信息（scripts/check-secrets.mjs）。
+//!
+//! #26-B 分页：旧协议一次返回全部连接——onlyListen=false 时本机轻松几千行，
+//! 前端一次渲染数千行要秒级（#20 的卡顿体感之一）。现在按页取：
+//! 取表 → 合并双栈 → 过滤 → 排序 → **先切片再补进程信息**（只查当前页的进程）。
+//! 「先切片再补信息」是首屏 <200ms 的关键：进程信息要 OpenProcess 查，
+//! 全表补一遍是上百毫秒，而用户只看得到当前页。
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -15,8 +23,8 @@ use serde::Serialize;
 use windows::Win32::{
     Foundation::{CloseHandle, FILETIME},
     NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCP_STATE_LISTEN, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
-        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_ALL,
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_ALL,
         TCP_TABLE_OWNER_PID_LISTENER,
     },
     Networking::WinSock::{AF_INET, AF_INET6},
@@ -66,11 +74,70 @@ struct RawRow {
     pid: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ProcMeta {
     name: String,
     path: Option<String>,
     started_at: Option<i64>,
+}
+
+/// 分页结果（#26-B）：本页行 + 过滤后总数 + 本页区间
+///
+/// 线协议镜像：src/plugins/ports/types.ts 的 PortPage
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortPage {
+    /// 本页的行
+    pub rows: Vec<PortEntry>,
+    /// 过滤后的总行数（前端据此算页数）
+    pub total: usize,
+    /// 本页起始偏移（前端翻页时回传）
+    pub offset: usize,
+    /// 实际生效的页大小
+    pub limit: usize,
+}
+
+/// 单页行数上限：再大就等于「一次又拉全量」，IPC 载荷与渲染都会失控
+pub const MAX_PAGE_ROWS: usize = 1000;
+/// 默认页大小（前端默认同值）
+pub const DEFAULT_PAGE_ROWS: usize = 200;
+
+/// 轻量分组行：按 (端口, PID) 合并双栈后的形态，**不含进程信息**。
+/// 分页的关键在此：先合并排序再切片，只给当前页补进程信息
+#[derive(Debug, Clone, PartialEq)]
+struct GroupedRow {
+    port: u16,
+    pid: u32,
+    family: String,
+    state: String,
+    local_addr: String,
+}
+
+impl GroupedRow {
+    /// 补上进程信息成一条可展示/可操作的行
+    fn into_entry(self, meta: &ProcMeta) -> PortEntry {
+        // 身份不明（拿不到完整路径）一律不可结束：宁可少杀，不可误杀
+        let protected =
+            meta.path.is_none() || is_protected(self.pid, &meta.name, meta.path.as_deref());
+        PortEntry {
+            port: self.port,
+            family: self.family,
+            state: self.state,
+            local_addr: self.local_addr,
+            pid: self.pid,
+            process_name: meta.name.clone(),
+            process_path: meta.path.clone(),
+            started_at: meta.started_at,
+            protected,
+        }
+    }
+
+    /// 文本过滤判定（进程名 / PID / 本地地址）：与旧的前端口径一致
+    fn matches(&self, query: &str, meta: &ProcMeta) -> bool {
+        meta.name.to_lowercase().contains(query)
+            || self.pid.to_string().contains(query)
+            || self.local_addr.to_lowercase().contains(query)
+    }
 }
 
 // ---------- 纯函数（可跨平台单测） ----------
@@ -212,6 +279,80 @@ fn check_bounds(count: usize, offset: usize, stride: usize, len: usize) -> Resul
         ));
     }
     Ok(())
+}
+
+/// 按 (端口, PID) 合并双栈行，并按 (端口, PID) 排序（纯函数：fake 表可测）
+///
+/// 合并规则沿用旧实现：同 PID 的 v4/v6 两行并成一行，family 记 "IPv4 + IPv6"，
+/// 双栈里只要有一侧 LISTEN，整行按 LISTEN 展示
+fn group_rows(rows: Vec<RawRow>, filter: Option<u16>) -> Vec<GroupedRow> {
+    let mut grouped: HashMap<(u16, u32), GroupedRow> = HashMap::new();
+    for r in rows {
+        if let Some(want) = filter
+            && r.port != want
+        {
+            continue;
+        }
+        let key = (r.port, r.pid);
+        match grouped.get_mut(&key) {
+            Some(entry) => {
+                if !entry.family.contains(r.family) {
+                    entry.family = format!("{} + {}", entry.family, r.family);
+                }
+                if state_name(r.state) == "LISTEN" {
+                    entry.state = "LISTEN".into();
+                }
+            }
+            None => {
+                grouped.insert(
+                    key,
+                    GroupedRow {
+                        port: r.port,
+                        pid: r.pid,
+                        family: r.family.to_string(),
+                        state: state_name(r.state).to_string(),
+                        local_addr: r.local_addr,
+                    },
+                );
+            }
+        }
+    }
+    let mut out: Vec<GroupedRow> = grouped.into_values().collect();
+    out.sort_by(|a, b| a.port.cmp(&b.port).then(a.pid.cmp(&b.pid)));
+    out
+}
+
+/// 文本过滤（纯函数）：进程名 / PID / 本地地址，大小写不敏感。
+/// 进程信息由调用方给（生产走带缓存的查询，测试给假值）
+fn filter_rows<F: Fn(u32) -> ProcMeta>(
+    rows: Vec<GroupedRow>,
+    query: &str,
+    meta_of: F,
+) -> Vec<GroupedRow> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return rows;
+    }
+    rows.into_iter()
+        .filter(|r| {
+            let meta = meta_of(r.pid);
+            r.matches(&q, &meta)
+        })
+        .collect()
+}
+
+/// 分页切片（纯函数）：返回 (本页行, 总数, 生效偏移)。
+/// 偏移越界时收敛到末页——前端翻页竞态（快速连点）不该拿到空页
+fn slice_page(
+    rows: Vec<GroupedRow>,
+    limit: usize,
+    offset: usize,
+) -> (Vec<GroupedRow>, usize, usize) {
+    let total = rows.len();
+    let limit = limit.clamp(1, MAX_PAGE_ROWS);
+    let offset = if total == 0 { 0 } else { offset.min(total - 1) };
+    let slice: Vec<GroupedRow> = rows.into_iter().skip(offset).take(limit).collect();
+    (slice, total, offset)
 }
 
 // ---------- Windows 采集 ----------
@@ -357,11 +498,113 @@ fn process_meta(pid: u32) -> ProcMeta {
     }
 }
 
+/// 进程元信息缓存（**仅展示用**）：pid → (取样时刻, 元信息)
+///
+/// 分页后每页只查几十个进程，但「按进程名过滤」要匹配全表——不缓存的话，
+/// 打字过程中每敲一个字符就是几百次 OpenProcess 查询。
+/// TTL 10s：够覆盖一次输入过程，又不至于让显示长期陈旧。
+///
+/// ⚠️ 结束进程路径（kill_port）**必须**走新鲜查询：PID 被复用时，陈旧的
+/// started_at 会让「启动时间复核」形同虚设（拿旧进程的启动时间去杀新进程）
+static PROC_META_CACHE: OnceLock<Mutex<HashMap<u32, (Instant, ProcMeta)>>> = OnceLock::new();
+
+/// 缓存 TTL：显示用元信息的最长保鲜期
+const META_TTL: Duration = Duration::from_secs(10);
+/// 缓存条目上限：超出整体清空（PID 复用快，缓存只需覆盖一次输入过程）
+const META_CACHE_MAX: usize = 4096;
+
+fn meta_cache() -> &'static Mutex<HashMap<u32, (Instant, ProcMeta)>> {
+    PROC_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 带缓存的进程元信息（展示/过滤用）
+fn process_meta_cached(pid: u32) -> ProcMeta {
+    if let Ok(guard) = meta_cache().lock()
+        && let Some((at, meta)) = guard.get(&pid)
+        && at.elapsed() < META_TTL
+    {
+        return meta.clone();
+    }
+    let meta = process_meta(pid);
+    if let Ok(mut guard) = meta_cache().lock() {
+        if guard.len() > META_CACHE_MAX {
+            guard.clear();
+        }
+        guard.insert(pid, (Instant::now(), meta.clone()));
+    }
+    meta
+}
+
 /// 列出端口占用。only_listen=true 走 LISTENER 表类（默认，Java 端口冲突就是它），
 /// false 走 ALL 取全部连接状态；filter 按端口精确过滤。
 /// IPv6 表取不到只降级告警（部分系统禁用 IPv6），IPv4 失败是硬失败。
+///
+/// 本函数**不限页、进程信息取新鲜值**——给 kill_port 的归属复核用
+/// （PID 复用时陈旧的 started_at 会让复核失效）。
 #[cfg(windows)]
 pub fn list_ports(filter: Option<u16>, only_listen: bool) -> Result<Vec<PortEntry>, String> {
+    let raw = collect_raw(only_listen)?;
+    let grouped = group_rows(raw, filter);
+    Ok(grouped
+        .into_iter()
+        .map(|g| {
+            let meta = process_meta(g.pid);
+            g.into_entry(&meta)
+        })
+        .collect())
+}
+
+/// 分页查询（#26-B）：取表 → 合并双栈 → 过滤 → 排序 → 切片 → 只给本页补进程信息。
+///
+/// - `filter`：端口精确过滤（面板从搜索条目进来时带）
+/// - `query`：文本过滤（进程名 / PID / 本地地址），空串 = 不过滤
+/// - `only_listen`：只看 LISTEN（默认）还是全部连接状态
+/// - `limit` / `offset`：分页区间，越界的偏移收敛到末页
+#[cfg(windows)]
+pub fn list_ports_page(
+    filter: Option<u16>,
+    query: Option<&str>,
+    only_listen: bool,
+    limit: usize,
+    offset: usize,
+) -> Result<PortPage, String> {
+    let raw = collect_raw(only_listen)?;
+    let grouped = group_rows(raw, filter);
+    let matched = match query.map(str::trim).filter(|q| !q.is_empty()) {
+        None => grouped,
+        Some(q) => filter_rows(grouped, q, process_meta_cached),
+    };
+    let (slice, total, offset) = slice_page(matched, limit, offset);
+    let rows = slice
+        .into_iter()
+        .map(|g| {
+            let meta = process_meta_cached(g.pid);
+            g.into_entry(&meta)
+        })
+        .collect();
+    Ok(PortPage {
+        rows,
+        total,
+        offset,
+        limit: limit.clamp(1, MAX_PAGE_ROWS),
+    })
+}
+
+/// 非 Windows 平台无端口表
+#[cfg(not(windows))]
+pub fn list_ports_page(
+    _filter: Option<u16>,
+    _query: Option<&str>,
+    _only_listen: bool,
+    _limit: usize,
+    _offset: usize,
+) -> Result<PortPage, String> {
+    Err("端口查询仅支持 Windows".into())
+}
+
+/// 取两张表并解析成原始行（IPv4 失败是硬失败，IPv6 只降级告警）
+#[cfg(windows)]
+fn collect_raw(only_listen: bool) -> Result<Vec<RawRow>, String> {
     let class = if only_listen {
         TCP_TABLE_OWNER_PID_LISTENER
     } else {
@@ -387,50 +630,7 @@ pub fn list_ports(filter: Option<u16>, only_listen: bool) -> Result<Vec<PortEntr
         }
     }
 
-    let mut grouped: HashMap<(u16, u32), PortEntry> = HashMap::new();
-    let mut metas: HashMap<u32, ProcMeta> = HashMap::new();
-    for r in rows {
-        if let Some(want) = filter
-            && r.port != want
-        {
-            continue;
-        }
-        let meta = metas.entry(r.pid).or_insert_with(|| process_meta(r.pid));
-        // 身份不明（拿不到完整路径）一律不可结束：宁可少杀，不可误杀
-        let protected =
-            meta.path.is_none() || is_protected(r.pid, &meta.name, meta.path.as_deref());
-        let key = (r.port, r.pid);
-        match grouped.get_mut(&key) {
-            Some(entry) => {
-                if !entry.family.contains(r.family) {
-                    entry.family = format!("{} + {}", entry.family, r.family);
-                }
-                // 双栈里只要有一侧 LISTEN，整行按 LISTEN 展示
-                if r.state == MIB_TCP_STATE_LISTEN.0 as u32 {
-                    entry.state = "LISTEN".into();
-                }
-            }
-            None => {
-                grouped.insert(
-                    key,
-                    PortEntry {
-                        port: r.port,
-                        family: r.family.to_string(),
-                        state: state_name(r.state).to_string(),
-                        local_addr: r.local_addr,
-                        pid: r.pid,
-                        process_name: meta.name.clone(),
-                        process_path: meta.path.clone(),
-                        started_at: meta.started_at,
-                        protected,
-                    },
-                );
-            }
-        }
-    }
-    let mut out: Vec<PortEntry> = grouped.into_values().collect();
-    out.sort_by(|a, b| a.port.cmp(&b.port).then(a.pid.cmp(&b.pid)));
-    Ok(out)
+    Ok(rows)
 }
 
 #[cfg(not(windows))]
@@ -589,6 +789,9 @@ impl super::plugin::Plugin for PortsPlugin {
 mod tests {
     use super::*;
     use crate::providers::plugin::Plugin;
+    // 解析测试要用 LISTEN 状态常量（生产代码改用 state_name 判定，保持纯函数跨平台）
+    #[cfg(windows)]
+    use windows::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE_LISTEN;
 
     /// 串行化对全局开关的读改窗口（与 texttools 的 TEST_LOCK 同款）
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -753,6 +956,188 @@ mod tests {
         assert!(check_bounds(MAX_ROWS + 1, 4, 24, usize::MAX).is_err());
         assert!(read_count(&[1, 0]).is_err());
         assert_eq!(read_count(&1u32.to_ne_bytes()), Ok(1));
+    }
+
+    // ---------- #26-B 分页与过滤（fake 表） ----------
+
+    /// 造一条原始行（fake 表）
+    fn raw(port: u16, pid: u32, family: &'static str, state: u32) -> RawRow {
+        RawRow {
+            port,
+            family,
+            state,
+            local_addr: format!("127.0.0.1:{port}"),
+            pid,
+        }
+    }
+
+    /// 假进程信息：pid 末位决定名字，便于按名字过滤
+    fn fake_meta(pid: u32) -> ProcMeta {
+        ProcMeta {
+            name: format!("app{}.exe", pid % 10),
+            path: Some(format!("C:\\fake\\app{}.exe", pid % 10)),
+            started_at: Some(1),
+        }
+    }
+
+    #[test]
+    fn 双栈同进程合并为一行且按端口排序() {
+        let rows = vec![
+            raw(8080, 100, "IPv4", 5),
+            raw(3000, 50, "IPv4", 2),
+            raw(8080, 100, "IPv6", 2),
+        ];
+        let grouped = group_rows(rows, None);
+        assert_eq!(grouped.len(), 2, "同 (端口, PID) 的双栈应合并为一行");
+        assert_eq!(grouped[0].port, 3000, "按端口升序");
+        assert_eq!(grouped[1].port, 8080);
+        assert_eq!(grouped[1].family, "IPv4 + IPv6");
+        assert_eq!(
+            grouped[1].state, "LISTEN",
+            "双栈里一侧 LISTEN 即整行 LISTEN"
+        );
+    }
+
+    #[test]
+    fn 端口过滤只留目标端口() {
+        let rows = vec![raw(8080, 100, "IPv4", 2), raw(9090, 101, "IPv4", 2)];
+        let grouped = group_rows(rows, Some(9090));
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].port, 9090);
+    }
+
+    #[test]
+    fn 文本过滤命中进程名pid与地址() {
+        let rows = group_rows(
+            vec![
+                raw(8080, 100, "IPv4", 2),
+                raw(9090, 101, "IPv4", 2),
+                raw(7070, 102, "IPv4", 2),
+            ],
+            None,
+        );
+        // 进程名：pid 100 → app0.exe
+        let hit = filter_rows(rows.clone(), "app0", fake_meta);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].pid, 100);
+        // PID 片段
+        let hit = filter_rows(rows.clone(), "101", fake_meta);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].pid, 101);
+        // 本地地址片段
+        let hit = filter_rows(rows.clone(), "7070", fake_meta);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].port, 7070);
+        // 空过滤 = 全放行
+        assert_eq!(filter_rows(rows.clone(), "  ", fake_meta).len(), 3);
+    }
+
+    #[test]
+    fn 大表分页切片与总数正确() {
+        // 5000 行（onlyListen=false 的量级）：分页后每页只出一小段
+        let rows: Vec<GroupedRow> = group_rows(
+            (0..5000u16)
+                .map(|i| raw(i % 60000 + 1, i as u32 + 1, "IPv4", 2))
+                .collect(),
+            None,
+        );
+        assert_eq!(rows.len(), 5000);
+        let (page, total, offset) = slice_page(rows.clone(), 200, 0);
+        assert_eq!(page.len(), 200);
+        assert_eq!(total, 5000);
+        assert_eq!(offset, 0);
+        // 第 3 页：偏移正确、仍是 200 行
+        let (page, total, offset) = slice_page(rows.clone(), 200, 400);
+        assert_eq!(page.len(), 200);
+        assert_eq!(offset, 400);
+        assert_eq!(total, 5000);
+        assert_eq!(page[0].port, rows[400].port, "页内容与偏移对应");
+        // 末页不满
+        let (page, _, _) = slice_page(rows.clone(), 200, 4800);
+        assert_eq!(page.len(), 200);
+        let (page, _, _) = slice_page(rows, 200, 4900);
+        assert_eq!(page.len(), 100, "末页只取剩下的");
+    }
+
+    #[test]
+    fn 偏移越界收敛到末页且空表不炸() {
+        let rows: Vec<GroupedRow> = group_rows(
+            (0..10u16)
+                .map(|i| raw(i + 1, i as u32 + 1, "IPv4", 2))
+                .collect(),
+            None,
+        );
+        let (page, total, offset) = slice_page(rows, 5, 999);
+        assert_eq!(total, 10);
+        assert_eq!(offset, 9, "越界偏移收敛到末页");
+        assert_eq!(page.len(), 1);
+        // 空表
+        let (page, total, offset) = slice_page(Vec::new(), 200, 100);
+        assert!(page.is_empty());
+        assert_eq!(total, 0);
+        assert_eq!(offset, 0);
+    }
+
+    #[test]
+    fn 页大小被夹在上限内() {
+        let rows: Vec<GroupedRow> = group_rows(
+            (0..MAX_PAGE_ROWS as u16 + 50)
+                .map(|i| raw(i + 1, i as u32 + 1, "IPv4", 2))
+                .collect(),
+            None,
+        );
+        let (page, total, _) = slice_page(rows, usize::MAX, 0);
+        assert_eq!(page.len(), MAX_PAGE_ROWS, "页大小不超过上限");
+        assert_eq!(total, MAX_PAGE_ROWS + 50);
+    }
+
+    /// 手动实测（#26-B 验收口径）：onlyListen=false 的首屏耗时与总行数。
+    /// 跑法：cargo test --lib 端口首屏耗时实测 -- --ignored --nocapture
+    #[test]
+    #[ignore = "手动实测：端口工作台首屏耗时与总行数"]
+    fn 端口首屏耗时实测() {
+        let t = Instant::now();
+        let page = list_ports_page(None, None, false, DEFAULT_PAGE_ROWS, 0).expect("取表");
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "onlyListen=false：总行 {}\t首屏 {} 行\t耗时 {:.1}ms",
+            page.total,
+            page.rows.len(),
+            ms
+        );
+        assert!(
+            ms < 200.0,
+            "首屏应 <200ms（实测 {ms:.1}ms，总行 {}）",
+            page.total
+        );
+        // 翻到第二页同样要是首屏量级
+        let t = Instant::now();
+        let page2 = list_ports_page(None, None, false, DEFAULT_PAGE_ROWS, DEFAULT_PAGE_ROWS)
+            .expect("取第二页");
+        let ms2 = t.elapsed().as_secs_f64() * 1000.0;
+        println!("第二页：{} 行\t耗时 {:.1}ms", page2.rows.len(), ms2);
+        assert!(ms2 < 200.0, "翻页应 <200ms（实测 {ms2:.1}ms）");
+
+        // 对照：旧口径（全量返回 + 全表补进程信息）
+        let t = Instant::now();
+        let all = list_ports(None, false).expect("取全量");
+        let ms_all = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "旧口径全量：{} 行\t耗时 {:.1}ms\t载荷约 {}KB",
+            all.len(),
+            ms_all,
+            serde_json::to_string(&all)
+                .map(|s| s.len() / 1024)
+                .unwrap_or(0)
+        );
+        // 全量口径的载荷才是前端卡顿的根源（IPC + 一次渲染数千行）
+        let payload = serde_json::to_string(&all).unwrap_or_default();
+        let page_payload = serde_json::to_string(&page.rows).unwrap_or_default();
+        println!(
+            "载荷对比：全量 {}KB → 分页 {}KB",
+            payload.len() / 1024,
+            page_payload.len() / 1024
+        );
     }
 
     #[cfg(windows)]
