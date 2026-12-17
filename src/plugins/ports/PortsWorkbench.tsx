@@ -14,8 +14,8 @@ interface Props extends PanelProps {
   initialPort: number | null;
 }
 
-/// 单页行数：与后端 DEFAULT_PAGE_ROWS 一致。页内还有虚拟列表兜底渲染量
-const PAGE_SIZE = 200;
+/// 单页行数：与后端 DEFAULT_PAGE_ROWS 一致（后端回包后会以它的 limit 为准）
+const DEFAULT_PAGE_SIZE = 200;
 
 /// 端口工作台：取表与结束进程都在后端（IP Helper），前端只管展示与确认。
 /// 刻意不挂 usePanelPaste —— 本面板有 input，而那个 hook 的前提是「面板无
@@ -33,6 +33,11 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
   /** 过滤后的总行数（分页器据此算页数） */
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(0);
+  /**
+   * 页大小：首次用前端默认，后端回包后以 res.limit 为准
+   * （页大小是后端口径，前端不自己另定一套）
+   */
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
   const [confirm, setConfirm] = useState<PortEntry | null>(null);
@@ -68,7 +73,7 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
     setLoading(true);
     try {
       const t = debounced.trim();
-      const req = pageRequest(page, PAGE_SIZE);
+      const req = pageRequest(page, pageSize);
       const res = await invoke<PortPage>("ports_list", {
         filter: filterPort,
         onlyListen,
@@ -79,11 +84,13 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
       if (seq !== reqSeq.current) return;
       setRows(res.rows);
       setTotal(res.total);
+      // 页大小以后端口径为准（前端默认只是首次请求的猜测值）
+      if (res.limit && res.limit !== pageSize) setPageSize(res.limit);
       setErr("");
       // 后端把越界偏移收敛到末页（翻页竞态/过滤后行数变少）：跟回真实页号，
       // 否则页码与内容对不上
       if (res.offset !== req.offset) {
-        setPage(Math.floor(res.offset / PAGE_SIZE));
+        setPage(Math.floor(res.offset / (res.limit || pageSize)));
       }
     } catch (e) {
       if (seq !== reqSeq.current) return;
@@ -93,7 +100,7 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
     } finally {
       if (seq === reqSeq.current) setLoading(false);
     }
-  }, [debounced, filterPort, onlyListen, page]);
+  }, [debounced, filterPort, onlyListen, page, pageSize]);
 
   useEffect(() => {
     void load();
@@ -109,33 +116,39 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
     setPage(0);
   }, []);
 
-  // 吸附态由真实滚动位置驱动，类名直接挂 DOM：滚动是高频事件，每次
-  // setState 都会拖着整张表重渲。行数变化时重新同步一次，避免空态切回
-  // 表格后残留旧的 is-scrolled。
+  // 滚动：位置进 state（虚拟窗口要按它算可见行），吸附态类名直接挂 DOM
+  // （不进 state——否则每次滚动都拖着整张表重渲）
   useEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
-    const sync = () => el.classList.toggle("is-scrolled", el.scrollTop > 0);
+    const sync = () => {
+      el.classList.toggle("is-scrolled", el.scrollTop > 0);
+      setScrollTop(el.scrollTop);
+    };
     sync();
     el.addEventListener("scroll", sync, { passive: true });
-    return () => el.removeEventListener("scroll", sync);
-  }, [rows.length]);
-
-  // 虚拟列表的滚动位置与视口高度：滚动位置进 state（算窗口要用），
-  // 视口高度用 ResizeObserver 跟（面板高度会随内容变化）
-  useEffect(() => {
-    const el = bodyRef.current;
-    if (!el) return;
-    const onScroll = () => setScrollTop(el.scrollTop);
-    el.addEventListener("scroll", onScroll, { passive: true });
     setViewportH(el.clientHeight);
     const ro = new ResizeObserver(() => setViewportH(el.clientHeight));
     ro.observe(el);
     return () => {
-      el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("scroll", sync);
       ro.disconnect();
     };
   }, []);
+
+  // 行数变化时重新同步一次吸附类名：空态切回表格后不该残留旧的 is-scrolled
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (el) el.classList.toggle("is-scrolled", el.scrollTop > 0);
+  }, [rows.length]);
+
+  // 翻页后回到顶部：否则滚动位置停在上一页的偏移，新页只渲染尾部行、
+  // 顶部留一大片空白（页内容与滚动位置对不上）
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (el) el.scrollTop = 0;
+    setScrollTop(0);
+  }, [page]);
 
   // 行高实测校正：字体与缩放会让硬编码的行高漂，首帧后按真实行高改一次
   useLayoutEffect(() => {
@@ -155,7 +168,7 @@ export function PortsWorkbench({ initialPort, onBack, focusRef }: Props) {
   );
   const visible = useMemo(() => rows.slice(win.start, win.end), [rows, win]);
 
-  const pageCount = pageCountOf(total, PAGE_SIZE);
+  const pageCount = pageCountOf(total, pageSize);
 
   const doKill = useCallback(
     async (row: PortEntry) => {

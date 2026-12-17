@@ -131,13 +131,6 @@ impl GroupedRow {
             protected,
         }
     }
-
-    /// 文本过滤判定（进程名 / PID / 本地地址）：与旧的前端口径一致
-    fn matches(&self, query: &str, meta: &ProcMeta) -> bool {
-        meta.name.to_lowercase().contains(query)
-            || self.pid.to_string().contains(query)
-            || self.local_addr.to_lowercase().contains(query)
-    }
 }
 
 // ---------- 纯函数（可跨平台单测） ----------
@@ -336,23 +329,43 @@ fn filter_rows<F: Fn(u32) -> ProcMeta>(
     rows.into_iter()
         .filter(|r| {
             let meta = meta_of(r.pid);
-            r.matches(&q, &meta)
+            row_matches(r, &meta, &q)
         })
         .collect()
 }
 
-/// 分页切片（纯函数）：返回 (本页行, 总数, 生效偏移)。
-/// 偏移越界时收敛到末页——前端翻页竞态（快速连点）不该拿到空页
-fn slice_page(
+/// 行是否命中文本过滤：进程名 / PID / 本地地址。
+/// 判定跨「行」与「进程信息」两侧（名字在进程上、端口与地址在行上），
+/// 故写成自由函数而不是挂在任一方的方法
+fn row_matches(row: &GroupedRow, meta: &ProcMeta, query: &str) -> bool {
+    meta.name.to_lowercase().contains(query)
+        || row.pid.to_string().contains(query)
+        || row.local_addr.to_lowercase().contains(query)
+}
+
+/// 分页切片结果（结构化优于位置元组：调用点按位解构容易静默错位）
+struct PageSlice {
+    /// 本页的行
     rows: Vec<GroupedRow>,
-    limit: usize,
+    /// 过滤后的总行数
+    total: usize,
+    /// 生效偏移
     offset: usize,
-) -> (Vec<GroupedRow>, usize, usize) {
+}
+
+/// 分页切片（纯函数）：偏移越界时收敛到**末页起点**——
+/// 收敛到 total-1 只会回一行，与「末页」语义不符（页码与内容会错位）
+fn slice_page(rows: Vec<GroupedRow>, limit: usize, offset: usize) -> PageSlice {
     let total = rows.len();
     let limit = limit.clamp(1, MAX_PAGE_ROWS);
-    let offset = if total == 0 { 0 } else { offset.min(total - 1) };
-    let slice: Vec<GroupedRow> = rows.into_iter().skip(offset).take(limit).collect();
-    (slice, total, offset)
+    let last_page_start = total.saturating_sub(1) / limit * limit;
+    let offset = offset.min(last_page_start);
+    let rows: Vec<GroupedRow> = rows.into_iter().skip(offset).take(limit).collect();
+    PageSlice {
+        rows,
+        total,
+        offset,
+    }
 }
 
 // ---------- Windows 采集 ----------
@@ -506,31 +519,62 @@ fn process_meta(pid: u32) -> ProcMeta {
 ///
 /// ⚠️ 结束进程路径（kill_port）**必须**走新鲜查询：PID 被复用时，陈旧的
 /// started_at 会让「启动时间复核」形同虚设（拿旧进程的启动时间去杀新进程）
-static PROC_META_CACHE: OnceLock<Mutex<HashMap<u32, (Instant, ProcMeta)>>> = OnceLock::new();
+struct MetaCache {
+    entries: HashMap<u32, (Instant, ProcMeta)>,
+    /// 条目最长保鲜期
+    ttl: Duration,
+    /// 条目上限（超出整体清空：PID 复用快，缓存只需覆盖一次输入过程）
+    max: usize,
+}
+
+impl MetaCache {
+    fn new(ttl: Duration, max: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl,
+            max,
+        }
+    }
+
+    /// 取新鲜条目（过期即视为没有——宁可多查一次进程，也不显示陈旧名字）
+    fn get(&self, pid: u32, now: Instant) -> Option<ProcMeta> {
+        self.entries
+            .get(&pid)
+            .filter(|(at, _)| now.duration_since(*at) < self.ttl)
+            .map(|(_, meta)| meta.clone())
+    }
+
+    /// 写入（超出上限整体清空）
+    fn put(&mut self, pid: u32, meta: ProcMeta, now: Instant) {
+        if self.entries.len() >= self.max {
+            self.entries.clear();
+        }
+        self.entries.insert(pid, (now, meta));
+    }
+}
+
+static PROC_META_CACHE: OnceLock<Mutex<MetaCache>> = OnceLock::new();
 
 /// 缓存 TTL：显示用元信息的最长保鲜期
 const META_TTL: Duration = Duration::from_secs(10);
 /// 缓存条目上限：超出整体清空（PID 复用快，缓存只需覆盖一次输入过程）
 const META_CACHE_MAX: usize = 4096;
 
-fn meta_cache() -> &'static Mutex<HashMap<u32, (Instant, ProcMeta)>> {
-    PROC_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn meta_cache() -> &'static Mutex<MetaCache> {
+    PROC_META_CACHE.get_or_init(|| Mutex::new(MetaCache::new(META_TTL, META_CACHE_MAX)))
 }
 
 /// 带缓存的进程元信息（展示/过滤用）
 fn process_meta_cached(pid: u32) -> ProcMeta {
+    let now = Instant::now();
     if let Ok(guard) = meta_cache().lock()
-        && let Some((at, meta)) = guard.get(&pid)
-        && at.elapsed() < META_TTL
+        && let Some(meta) = guard.get(pid, now)
     {
-        return meta.clone();
+        return meta;
     }
     let meta = process_meta(pid);
     if let Ok(mut guard) = meta_cache().lock() {
-        if guard.len() > META_CACHE_MAX {
-            guard.clear();
-        }
-        guard.insert(pid, (Instant::now(), meta.clone()));
+        guard.put(pid, meta.clone(), now);
     }
     meta
 }
@@ -574,8 +618,9 @@ pub fn list_ports_page(
         None => grouped,
         Some(q) => filter_rows(grouped, q, process_meta_cached),
     };
-    let (slice, total, offset) = slice_page(matched, limit, offset);
+    let slice = slice_page(matched, limit, offset);
     let rows = slice
+        .rows
         .into_iter()
         .map(|g| {
             let meta = process_meta_cached(g.pid);
@@ -584,8 +629,8 @@ pub fn list_ports_page(
         .collect();
     Ok(PortPage {
         rows,
-        total,
-        offset,
+        total: slice.total,
+        offset: slice.offset,
         limit: limit.clamp(1, MAX_PAGE_ROWS),
     })
 }
@@ -960,13 +1005,25 @@ mod tests {
 
     // ---------- #26-B 分页与过滤（fake 表） ----------
 
-    /// 造一条原始行（fake 表）
+    /// 造一条原始行（fake 表）。地址只放 IP——生产解析出来的 local_addr
+    /// 就是纯 IP（不带端口），假表带端口会给出「地址能命中端口」的虚假信心
     fn raw(port: u16, pid: u32, family: &'static str, state: u32) -> RawRow {
         RawRow {
             port,
             family,
             state,
-            local_addr: format!("127.0.0.1:{port}"),
+            local_addr: "127.0.0.1".to_string(),
+            pid,
+        }
+    }
+
+    /// 造一条带指定本地地址的原始行（地址过滤用例）
+    fn raw_at(port: u16, pid: u32, addr: &str) -> RawRow {
+        RawRow {
+            port,
+            family: "IPv4",
+            state: 2,
+            local_addr: addr.to_string(),
             pid,
         }
     }
@@ -1012,7 +1069,7 @@ mod tests {
             vec![
                 raw(8080, 100, "IPv4", 2),
                 raw(9090, 101, "IPv4", 2),
-                raw(7070, 102, "IPv4", 2),
+                raw_at(7070, 102, "192.0.2.7"),
             ],
             None,
         );
@@ -1024,10 +1081,11 @@ mod tests {
         let hit = filter_rows(rows.clone(), "101", fake_meta);
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].pid, 101);
-        // 本地地址片段
-        let hit = filter_rows(rows.clone(), "7070", fake_meta);
+        // 本地地址片段（生产里 local_addr 是纯 IP，不含端口；
+        // 用 RFC 5737 文档地址段，敏感信息扫描的白名单内）
+        let hit = filter_rows(rows.clone(), "192.0.2", fake_meta);
         assert_eq!(hit.len(), 1);
-        assert_eq!(hit[0].port, 7070);
+        assert_eq!(hit[0].pid, 102);
         // 空过滤 = 全放行
         assert_eq!(filter_rows(rows.clone(), "  ", fake_meta).len(), 3);
     }
@@ -1042,21 +1100,29 @@ mod tests {
             None,
         );
         assert_eq!(rows.len(), 5000);
-        let (page, total, offset) = slice_page(rows.clone(), 200, 0);
-        assert_eq!(page.len(), 200);
-        assert_eq!(total, 5000);
-        assert_eq!(offset, 0);
+        let page = slice_page(rows.clone(), 200, 0);
+        assert_eq!(page.rows.len(), 200);
+        assert_eq!(page.total, 5000);
+        assert_eq!(page.offset, 0);
         // 第 3 页：偏移正确、仍是 200 行
-        let (page, total, offset) = slice_page(rows.clone(), 200, 400);
-        assert_eq!(page.len(), 200);
-        assert_eq!(offset, 400);
-        assert_eq!(total, 5000);
-        assert_eq!(page[0].port, rows[400].port, "页内容与偏移对应");
-        // 末页不满
-        let (page, _, _) = slice_page(rows.clone(), 200, 4800);
-        assert_eq!(page.len(), 200);
-        let (page, _, _) = slice_page(rows, 200, 4900);
-        assert_eq!(page.len(), 100, "末页只取剩下的");
+        let page = slice_page(rows.clone(), 200, 400);
+        assert_eq!(page.rows.len(), 200);
+        assert_eq!(page.offset, 400);
+        assert_eq!(page.total, 5000);
+        assert_eq!(page.rows[0].port, rows[400].port, "页内容与偏移对应");
+        // 末页：5000 恰是 200 的整数倍 → 末页满页
+        let page = slice_page(rows.clone(), 200, 4800);
+        assert_eq!(page.rows.len(), 200);
+        // 非整数倍时末页不满（4500 行 → 末页 100 行）
+        let odd: Vec<GroupedRow> = group_rows(
+            (0..4500u16)
+                .map(|i| raw(i % 60000 + 1, i as u32 + 1, "IPv4", 2))
+                .collect(),
+            None,
+        );
+        let page = slice_page(odd, 200, 4400);
+        assert_eq!(page.rows.len(), 100, "末页只取剩下的");
+        assert_eq!(page.offset, 4400);
     }
 
     #[test]
@@ -1067,15 +1133,16 @@ mod tests {
                 .collect(),
             None,
         );
-        let (page, total, offset) = slice_page(rows, 5, 999);
-        assert_eq!(total, 10);
-        assert_eq!(offset, 9, "越界偏移收敛到末页");
-        assert_eq!(page.len(), 1);
+        // 越界偏移收敛到末页起点（不是 total-1：那样只会回一行）
+        let page = slice_page(rows, 5, 999);
+        assert_eq!(page.total, 10);
+        assert_eq!(page.offset, 5, "越界偏移收敛到末页起点");
+        assert_eq!(page.rows.len(), 5, "末页是完整一页");
         // 空表
-        let (page, total, offset) = slice_page(Vec::new(), 200, 100);
-        assert!(page.is_empty());
-        assert_eq!(total, 0);
-        assert_eq!(offset, 0);
+        let page = slice_page(Vec::new(), 200, 100);
+        assert!(page.rows.is_empty());
+        assert_eq!(page.total, 0);
+        assert_eq!(page.offset, 0);
     }
 
     #[test]
@@ -1086,9 +1153,48 @@ mod tests {
                 .collect(),
             None,
         );
-        let (page, total, _) = slice_page(rows, usize::MAX, 0);
-        assert_eq!(page.len(), MAX_PAGE_ROWS, "页大小不超过上限");
-        assert_eq!(total, MAX_PAGE_ROWS + 50);
+        let page = slice_page(rows, usize::MAX, 0);
+        assert_eq!(page.rows.len(), MAX_PAGE_ROWS, "页大小不超过上限");
+        assert_eq!(page.total, MAX_PAGE_ROWS + 50);
+    }
+
+    /// 5000 行量级下分页路径自身的耗时上限（#26-B 验收：首屏 <200ms）。
+    /// 真表读取由内核完成（毫秒级），这里锁的是「合并→过滤→切片」这段
+    /// 自有开销不随表规模劣化
+    #[test]
+    fn 五千行分页路径耗时在预算内() {
+        let rows: Vec<GroupedRow> = group_rows(
+            (0..5000u16)
+                .map(|i| raw(i % 60000 + 1, i as u32 + 1, "IPv4", 2))
+                .collect(),
+            None,
+        );
+        let started = std::time::Instant::now();
+        let matched = filter_rows(rows.clone(), "app", fake_meta);
+        let page = slice_page(matched, 200, 0);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(page.rows.len(), 200);
+        assert_eq!(page.total, 5000);
+        assert!(ms < 200.0, "分页路径应 <200ms（实测 {ms:.1}ms）");
+    }
+
+    /// 进程元信息缓存：过期即失效、超上限整体清空
+    #[test]
+    fn 进程缓存过期失效且超限清空() {
+        let mut cache = MetaCache::new(Duration::from_millis(50), 2);
+        let t0 = Instant::now();
+        let meta = fake_meta(1);
+        cache.put(1, meta.clone(), t0);
+        assert_eq!(cache.get(1, t0).unwrap().name, meta.name);
+        // 未写入的取不到
+        assert!(cache.get(2, t0).is_none());
+        // 过期后取不到（宁可多查一次进程，也不显示陈旧名字）
+        assert!(cache.get(1, t0 + Duration::from_millis(60)).is_none());
+        // 超上限整体清空
+        cache.put(2, meta.clone(), t0);
+        cache.put(3, meta.clone(), t0);
+        assert!(cache.get(1, t0).is_none(), "超上限应整体清空");
+        assert_eq!(cache.get(3, t0).unwrap().name, meta.name);
     }
 
     /// 手动实测（#26-B 验收口径）：onlyListen=false 的首屏耗时与总行数。

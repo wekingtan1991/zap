@@ -111,8 +111,10 @@
 
 .zap-ports-table td {
   padding: 5px 6px;
-  /* 行高固定：虚拟列表按行高算可见窗口（PORT_ROW_H），两边必须一致；
-     真实行高由首帧实测校正一次（字体/缩放会让硬编码漂） */
+  /* 行高固定：虚拟列表按行高算可见窗口（PORT_ROW_H），两边必须一致。
+     box-sizing 显式写死——Tailwind preflight 的全局 border-box 兜底，
+     但这行高度是虚拟列表的算法输入，不能依赖别处的全局样式 */
+  box-sizing: border-box;
   height: 27px;
   border-bottom: 1px solid var(--zap-w-08);
   white-space: nowrap;

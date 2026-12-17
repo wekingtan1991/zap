@@ -118,6 +118,24 @@ describe("端口工作台分页（#26-B）", () => {
     expect(lastListArgs()?.query).toBeNull();
   });
 
+  it("翻页后滚动位置回到顶部（否则新页只渲染尾部行、顶部大片空白）", async () => {
+    const { container } = renderBench();
+    await waitFor(() => expect(screen.getByText(/第 1\/3 页/)).toBeTruthy());
+    // jsdom 无布局，scrollTop 写不进去——装个 setter 观察组件是否把它归零
+    const body = container.querySelector(".zap-ports-body") as HTMLElement;
+    let scrollTop = 128;
+    Object.defineProperty(body, "scrollTop", {
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = v;
+      },
+      configurable: true,
+    });
+    fireEvent.click(screen.getByLabelText("下一页"));
+    await waitFor(() => expect(screen.getByText(/第 2\/3 页/)).toBeTruthy());
+    expect(scrollTop).toBe(0);
+  });
+
   /// #26-B 验收口径：5000 行时前端不得一次渲染数千行——
   /// 虚拟列表只渲染视口窗口（jsdom 无布局，视口高 0 → 只剩上下文行）
   it("5000 行只渲染视口窗口，不一次渲染数千行", async () => {
