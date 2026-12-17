@@ -7,9 +7,10 @@
 //!
 //! 运行：cargo bench --bench layers（数字随机器变，只与本机 baseline.json 比）
 
+use std::hint::black_box;
 use std::path::PathBuf;
 
-use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use zap_lib::providers::db;
 use zap_lib::providers::matching::MatchForms;
 use zap_lib::providers::vault;
