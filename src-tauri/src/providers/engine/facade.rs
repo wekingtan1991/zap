@@ -221,14 +221,37 @@ impl SearchEngine {
         r
     }
 
+    /// 账号库动作：复制与解密类走两段式（#25 锁内纪律）
+    ///
+    /// 锁内只取字段或密文（纯 DB 点查）；DPAPI 解密与剪贴板复制在锁外做——
+    /// 剪贴板写入退避最长约 370ms，锁内做会把共享连接按住 370ms，期间搜索
+    /// 与其它点击全部排队（#20 记录的「点了没反应」）。最后短锁刷一次
+    /// 「最近使用」，写类动作（pin/delete/url）照旧锁内完成。
     pub fn vault_action(
         &self,
         id: i64,
         action: &str,
         pwd_clear_secs: i64,
     ) -> Result<String, String> {
-        let conn = self.conn();
-        vault::action(&conn, id, action, pwd_clear_secs)
+        if !vault::is_two_phase(action) {
+            let conn = self.conn();
+            return vault::action(&conn, id, action, pwd_clear_secs);
+        }
+        let prepared = {
+            let conn = self.conn();
+            vault::prepare(&conn, id, action)?
+        };
+        // ↑ 锁在这里释放：解密与剪贴板复制不再占着共享连接
+        let outcome = vault::execute(prepared, pwd_clear_secs)?;
+        if outcome.bump {
+            let conn = self.conn();
+            vault::bump_used(&conn, id);
+        }
+        if let Some(plain) = outcome.clear_plain {
+            // 延时清空的序列号在 bump 之后取，与旧实现同序（#25 不改语义）
+            vault::schedule_clear(plain, vault::clipboard_seq(), pwd_clear_secs);
+        }
+        Ok(outcome.message)
     }
 
     pub fn vault_get(&self, id: i64) -> Result<vault::VaultRecord, String> {

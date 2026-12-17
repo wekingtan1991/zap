@@ -1,4 +1,4 @@
-# 诊断与卡死现场采集（#21 / #22 / #23 / #24）
+# 诊断与卡死现场采集（#21 / #22 / #23 / #24 / #25）
 
 > 适用版本：v0.20.2 之后。目标：一次真实搜索能在 `zap.log` 里定位最慢源与锁等待；
 > 卡死时能按本文抓 dump 并知道先看哪些线程。日志不含 query 原文、剪贴板内容、
@@ -8,6 +8,8 @@
 > 请求耗时，超时源的补发另有 `perf search_slow` 行；两者都不含查询原文。
 > #24 起窗口源改为后台快照线程（见 §2.3）：`perf winsys` 记录每一轮后台刷新及
 > 发布/回退情况，搜索热路径不再触发枚举。
+> #25 起共享连接锁有纪律行（见 §2.4）：等锁或持锁超阈值落 `[W] clip_lock`，
+> 命令层（点击条目、账号库动作）从此也有现场可查。
 
 ## 1. 日志在哪
 
@@ -122,6 +124,23 @@
 - 窗口匹配/排序（`score * 0.55 - 名次`、拼音 forms、id `win:{:x}`、target 十进制
   hwnd、subtitle 进程名）与激活/粘贴逻辑保持不变。
 
+### 2.4 共享连接锁纪律（#25）
+
+共享连接（剪贴板历史 / 账号库 / 设置共用一把 SQLite 连接）此前只在搜索与空面板
+呼出路径记等待时长，命令层（点击条目、账号库动作）没有现场可查。现在所有经
+`SearchEngine::conn()` 取锁的路径都在锁释放时判定一次：
+
+| 行 | 字段 | 说明 |
+|---|---|---|
+| `[W] clip_lock` | `wait_ms` `hold_ms` | 等锁或持锁超阈值时落一行；这是告警行不是 perf 行，不受采样率影响 |
+
+- 阈值：等锁 ≥ 50ms 或持锁 ≥ 200ms 才落行，低于阈值不记，避免长会话被锁抖动刷屏。
+- `wait_ms` 大：有别的线程占着共享连接（搜索源、账号库动作、导入导出），本次调用在排队；
+  「点了没反应」多半出在这里。
+- `hold_ms` 大：占锁者自己在锁内做了慢操作。账号库复制已改两段式（锁内只取密文，
+  解密与剪贴板复制在锁外），复制类动作的 `hold_ms` 应回到毫秒级；若又出现数百毫秒，
+  说明有人把慢操作放回了锁内。
+
 ## 3. 采样开关
 
 默认 1/10 采样，避免每击键写盘；超过阈值（默认 100ms）的慢请求另有一条保底，
@@ -145,6 +164,7 @@ $env:ZAP_PERF_SAMPLE = "1"; $env:ZAP_PERF_SLOW_MS = "100"; .\zap.exe
 - 找最慢源：`Select-String -Path zap.log -Pattern "perf.search" | Select-Object -Last 50`，看每行 `slowest` 与 `src`。
 - 慢源补发：`Select-String -Path zap.log -Pattern "perf.search_slow"` 看 `source`、`late_ms` 与实际执行耗时；快批 `src` 中超预算源记的是预算值。
 - 锁排队：比较 `clip_wait_ms`（排队）与 `clip_hold_ms`（持锁执行）。等待高说明其他命令在抢连接；持有高说明 DB 源本身慢。
+- 共享连接锁告警：`Select-String -Path zap.log -Pattern "clip_lock"`；`wait_ms` 大说明有人占着连接（本次调用在排队），`hold_ms` 大说明占锁者把慢操作放进了锁内。
 - 长会话卡死前最后一条 `perf` 行的 `req`/`total_ms`，配合下方 dump 的线程栈时间段对照。搜索池线程名为 `zap-search-{0..3}`；应用索引相关线程为 `zap-app-index`（协调/全量扫描与首扫）、`zap-app-watch`（开始菜单目录监听，每个根目录一个）、`zap-app-icons`（图标回填）；窗口快照线程为 `zap-winsys`（周期枚举，不阻塞搜索）。
 - 窗口源刷新：`Select-String -Path zap.log -Pattern "perf.winsys"`；`budget_hit=1` 且 `kept_old=1` 表示本轮超预算并回退旧快照，结合 `skipped`（无响应/超时窗口数）与 `total_ms` 判断是否长时间卡在个别窗口；`read_wait_us` 长期接近 0 说明搜索侧读快照无锁竞争。
 - 应用索引增量：`Select-String -Path zap.log -Pattern "perf.apps_(scan|refresh|reconcile)|perf.icon_backfill"`；无变化呼出/对账应只有 `apps_reconcile` 且计数全 0，`apps_scan` 应只在启动与 5 分钟兜底出现。
