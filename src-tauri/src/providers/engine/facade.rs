@@ -41,6 +41,10 @@ impl SearchEngine {
     /// 按行号删剪贴板条目：kind 分流两表——两表自增行号独立，clipimg 必须打
     /// 图片表（与 clipimg_pin 同款撞号陷阱）。固定条目允许显式删除（用户
     /// 意图优先于固定豁免），返回是否确有删除
+    ///
+    /// #26-A：外置的图片文件不在此即时删除——入库线程可能正写同一张图
+    /// （同 sha 会复用同一路径），即时删会让新行指向缺失的文件。改由后台 GC
+    /// 按「DB 引用集合」延迟回收（宽限期后删除孤儿文件）
     pub fn clip_delete_row(&self, kind: &str, id: i64) -> Result<bool, String> {
         let conn = self.conn();
         let table = if kind == "clipimg" {
@@ -74,6 +78,13 @@ impl SearchEngine {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
     }
 
+    /// 干净退出标记（#26-A）：下次启动据此决定要不要做全库 quick_check。
+    /// 上次不是干净退出（崩溃/断电）时必查——那正是坏库最容易出现的时候
+    pub fn mark_clean_exit(&self) {
+        let conn = self.conn();
+        super::db::mark_clean_exit(&conn);
+    }
+
     /// 按给定顺序取多条剪贴板全文（合并粘贴用）：个别行号已被清理则跳过，
     /// 返回按入参顺序的存留文本。锁内纯库操作
     pub fn clip_texts(&self, ids: &[i64]) -> Vec<String> {
@@ -90,15 +101,25 @@ impl SearchEngine {
     }
 
     /// 按行号取剪贴板图片全图（clipimg 条目回贴用）
+    ///
+    /// 锁纪律（#25 + #26-A）：锁内只取行（纯 DB 点查），读图片文件在锁外——
+    /// 全图可达 16MB，文件 IO 压在共享连接锁上会让搜索与账号库动作排队
     pub fn clip_image(&self, id: i64) -> Option<(u32, u32, Vec<u8>)> {
-        let conn = self.conn();
-        clipimage::get(&conn, id)
+        let row = {
+            let conn = self.conn();
+            clipimage::row(&conn, id)?
+        };
+        let png = clipimage::load_payload(&self.images, &row)?;
+        Some((row.width, row.height, png))
     }
 
     /// 按行号取剪贴板图片全图与元信息（预览面板用）：pinned 是固定按钮初始态
     pub fn clip_image_meta(&self, id: i64) -> Option<clipimage::ImageFull> {
-        let conn = self.conn();
-        clipimage::get_full(&conn, id)
+        let row = {
+            let conn = self.conn();
+            clipimage::row(&conn, id)?
+        };
+        clipimage::load_full(&self.images, &row)
     }
 
     /// 图片表固定/取消固定：clip_pin 走「文本表先命中」的兜底链路，两表

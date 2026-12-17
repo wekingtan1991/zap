@@ -251,7 +251,10 @@ pub fn run() {
             providers::dragout::cleanup_stale();
             let db_path = db_dir.join("zap.db");
             let engine = SearchEngine::new(&db_path);
-            providers::watcher::spawn_watcher(db_path);
+            providers::watcher::spawn_watcher(db_path.clone());
+            // 后台维护（#26-A）：图片外置迁移 + 孤儿回收 + WAL checkpoint +
+            // 空间回收。延后启动（首轮延迟 20s），不占冷启动路径
+            providers::maintenance::spawn(db_path);
 
             // providers → crate 根的反向依赖边以回调注册反转（评审 P1-17 步 0，
             // lib.rs 拆分的前置）：drop 编排与「在 zap 中打开」属于面板编排层，
@@ -476,7 +479,12 @@ pub fn run() {
             // 库文件不会随长期运行无界增长；同步命令快速、失败静默（退出路径
             // 不因诊断动作失败而卡住）
             if matches!(event, tauri::RunEvent::Exit) {
-                app.state::<AppState>().engine.wal_checkpoint();
+                let engine = app.state::<AppState>().engine.clone();
+                engine.wal_checkpoint();
+                // 干净退出标记（#26-A）：下次启动据此决定要不要做全库
+                // quick_check——上次不是干净退出（崩溃/断电）时必查，那正是
+                // 坏库最容易出现的时候。标记写失败只是下次多查一遍
+                engine.mark_clean_exit();
             }
         });
 }

@@ -85,6 +85,33 @@ export function ClipboardSection({ st, setSt }: Props) {
       </div>
       <div className="flex min-h-[42px] items-center justify-between gap-3">
         <span className="flex min-w-0 flex-col gap-px">
+          <Label htmlFor="set-image-store" className="text-[13px] font-normal text-foreground">
+            图片存储
+          </Label>
+          <span className="text-[11px] leading-snug text-muted-foreground">
+            外置：图片存独立文件，数据库只留索引（库体积不再随截图膨胀）；
+            存库内：图片留在数据库里（兼容旧行为，切换后由后台线程最长 5
+            分钟内搬回）
+          </span>
+        </span>
+        <Select
+          value={st.imageStore ?? "file"}
+          disabled={!st.clipEnabled}
+          onValueChange={(v) =>
+            setSt((s) => (s ? { ...s, imageStore: v } : s))
+          }
+        >
+          <SelectTrigger id="set-image-store" className="h-[30px] w-[126px]">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="file">外置文件</SelectItem>
+            <SelectItem value="inline">存库内</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="flex min-h-[42px] items-center justify-between gap-3">
+        <span className="flex min-w-0 flex-col gap-px">
           <Label
             htmlFor="set-autopaste"
             className="text-[13px] font-normal text-foreground"

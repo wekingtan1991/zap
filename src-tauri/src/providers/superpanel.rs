@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
+use super::winclip;
+
 /// Ctrl+C 后等待剪贴板变化的上限（慢应用放宽到 400ms）
 const CAPTURE_TIMEOUT_MS: u64 = 400;
 
@@ -67,17 +69,17 @@ fn capture_outcome(seq_changed: bool, captured: Option<String>) -> CaptureOutcom
 }
 
 /// 恢复抓取前的剪贴板现场。文本走 set_text + retrying（剪贴板被占用可瞬时
-/// 失败）；图片走 set_image_dib 直写——arboard set_image 要先编码整张 PNG，
-/// 大图秒级（ccf7ac7 实测 39MB 5.8s），恢复路径同样不能踩
-fn restore_clipboard(orig_text: Option<String>, orig_img: Option<arboard::ImageData>) {
+/// 失败）；图片走原样写回——DIB 字节逐字节还原（RGBA 往返会改像素格式，
+/// 原样还原既保真又省一次解码）
+fn restore_clipboard(orig_text: Option<String>, orig_img: Option<winclip::ImageSnapshot>) {
     if let Some(t) = orig_text {
         let _ = super::clipboard::retrying(move || {
             let t = t.clone();
             arboard::Clipboard::new().and_then(|mut cb| cb.set_text(t))
         });
     } else if let Some(img) = orig_img {
-        // arboard ImageData 的 width/height 本就是 usize，直接传
-        let _ = super::clipboard::set_image_dib(img.width, img.height, &img.bytes);
+        // 原样写回：CF_DIB/CF_DIBV5 字节直接放回剪贴板，不经 RGBA 转换
+        let _ = winclip::restore_image_snapshot(&img);
     }
 }
 
@@ -111,11 +113,10 @@ pub fn trigger_from_hotkey(app: &AppHandle) {
         let orig_text = arboard::Clipboard::new()
             .and_then(|mut cb| cb.get_text())
             .ok();
-        // 原剪贴板非文本时（截图等）读图恢复
+        // 原剪贴板非文本时（截图等）读图恢复：原样抓 DIB 字节，不解码成
+        // RGBA（#26 大图峰值：解码会让 4K 图同时驻留 DIB 副本与 RGBA 缓冲）
         let orig_img = if orig_text.is_none() {
-            arboard::Clipboard::new()
-                .and_then(|mut cb| cb.get_image())
-                .ok()
+            winclip::capture_image_snapshot()
         } else {
             None
         };

@@ -42,10 +42,27 @@ struct ImageTask {
     height: u32,
 }
 
+/// 图片入队前的像素上限：RGBA 常驻 = 宽×高×4 字节，1600 万像素 ≈ 64MB。
+/// 超过此规模（多屏拼接/超大画布）直接拒收——内存峰值优先于完整性
+const MAX_IMAGE_PIXELS: u64 = 16_000_000;
+
+/// 图片入库队列深度：2 张 4K RGBA ≈ 66MB 上限。
+/// 早版取 4（≈130MB）：截图是人工动作，一秒一张都算密集，深度 2 足够，
+/// 队列再深只是把内存峰值抬得更高（#26 大图峰值项）
+const IMAGE_QUEUE_DEPTH: usize = 2;
+
 /// 图片入库 worker：channel 断开（监听线程退出）后归还连接，测试可内联驱动
-fn image_store_loop(conn: Connection, rx: std::sync::mpsc::Receiver<ImageTask>) -> Connection {
+fn image_store_loop(
+    conn: Connection,
+    rx: std::sync::mpsc::Receiver<ImageTask>,
+    store: super::clipstore::ImageStore,
+) -> Connection {
     for task in rx {
-        let _ = super::clipimage::store(&conn, &task.rgba, task.width, task.height);
+        // 存储模式随设置走：默认外置到内容寻址文件，切回 inline 则留在库里
+        let mode = super::appconfig::get(&conn, super::appconfig::KEY_IMAGE_STORE)
+            .map(|v| super::clipimage::StoreMode::parse(&v))
+            .unwrap_or(super::clipimage::StoreMode::File);
+        let _ = super::clipimage::store(&conn, &task.rgba, task.width, task.height, &store, mode);
     }
     conn
 }
@@ -53,20 +70,24 @@ fn image_store_loop(conn: Connection, rx: std::sync::mpsc::Receiver<ImageTask>) 
 /// 启动剪贴板监听线程：独立消息循环 + 独立写连接（WAL 下与读连接并存）。
 /// 图片入库另起一线程：PNG 编码 + sha256 + 缩略图对 4K 截图可达数百毫秒，
 /// 同步跑在回调里会拖住监听，截完图立刻呼出面板可能赶不上入库——回调只取
-/// RGBA 丢队列。队列有界（4 张 4K RGBA ≈ 130MB 上限）防截图风暴打爆内存，
+/// RGBA 丢队列。队列有界（2 张 4K RGBA ≈ 66MB 上限）防截图风暴打爆内存，
 /// 满即丢新图：风暴下入库本就追不上，静默优于阻塞监听
 pub fn spawn_watcher(db_path: PathBuf) {
-    let (img_tx, img_rx) = std::sync::mpsc::sync_channel::<ImageTask>(4);
+    let (img_tx, img_rx) = std::sync::mpsc::sync_channel::<ImageTask>(IMAGE_QUEUE_DEPTH);
     let worker_path = db_path.clone();
     std::thread::spawn(move || {
-        let conn = match super::db::open_db_resilient(&worker_path) {
+        // 后台写连接：busy_timeout 5s（UI 共享连接是 1.5s）——后台等得起，
+        // 写冲突退避重试，别把剪贴板条目丢掉（#26 现场 4 次 database is locked）
+        let conn = match super::db::open_db_resilient_writer(&worker_path) {
             Ok(c) => c,
             Err(e) => {
                 super::diag::log_err(&format!("剪贴板图片入库线程打开数据库失败: {e}"));
                 return;
             }
         };
-        let _ = image_store_loop(conn, img_rx);
+        let store = super::clipstore::ImageStore::from_db_path(&worker_path)
+            .unwrap_or_else(|| super::clipstore::ImageStore::new(&worker_path));
+        let _ = image_store_loop(conn, img_rx, store);
     });
     std::thread::spawn(move || {
         // watcher 自愈（评审 P1-11）：master.run() 退出（消息循环异常）或
@@ -82,7 +103,7 @@ pub fn spawn_watcher(db_path: PathBuf) {
                 ));
                 std::thread::sleep(std::time::Duration::from_secs(5));
             }
-            let conn = match super::db::open_db_resilient(&db_path) {
+            let conn = match super::db::open_db_resilient_writer(&db_path) {
                 Ok(c) => c,
                 Err(e) => {
                     super::diag::log_err(&format!("剪贴板数据库打开失败: {e}"));
@@ -141,13 +162,19 @@ pub fn spawn_watcher(db_path: PathBuf) {
                             // 一次算好，读取路径不再对全文现算。
                             // 入库失败（磁盘满/锁超时）静默丢条无任何线索，留痕
                             // （2026-11-04 评审 R18）
-                            if let Err(e) = self.conn.execute(
-                                "INSERT INTO clipboard_history(content, created_at, head, nl_count)
-                                 VALUES(?1, ?2, substr(?1, 1, 256),
-                                        length(?1) - length(replace(?1, char(10), '')))
-                                 ON CONFLICT(content) DO UPDATE SET created_at=excluded.created_at",
-                                params![text, now],
-                            ) {
+                            // 写冲突退避重试（#26-A）：监听是后台线程，等得起；
+                            // 别为了一次写冲突就把用户的剪贴板内容丢掉
+                            // （#20 现场 4 次 database is locked）。冲突次数进诊断
+                            let inserted = super::db::write_retry(|| {
+                                self.conn.execute(
+                                    "INSERT INTO clipboard_history(content, created_at, head, nl_count)
+                                     VALUES(?1, ?2, substr(?1, 1, 256),
+                                            length(?1) - length(replace(?1, char(10), '')))
+                                     ON CONFLICT(content) DO UPDATE SET created_at=excluded.created_at",
+                                    params![text, now],
+                                )
+                            });
+                            if let Err(e) = inserted {
                                 super::diag::log_err(&format!("clip\t剪贴板入库失败\t{e}"));
                             }
                             // 清理让位于固定：置顶条目不参与保留条数淘汰
@@ -163,10 +190,20 @@ pub fn spawn_watcher(db_path: PathBuf) {
                     } else if let Ok(img) = self.cb.get_image() {
                         // 无文本可取时尝试图片（截图类）：只取 RGBA 丢队列，编码/哈希/
                         // 缩略图在独立线程；队列满丢弃（风暴保护，见 spawn_watcher 注释）
+                        let width = img.width as u32;
+                        let height = img.height as u32;
+                        // 超大画布拒收：RGBA 常驻内存 = 宽×高×4，1600 万像素以上
+                        // 会把内存峰值推到 64MB+（#26 大图峰值项）
+                        if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+                            super::diag::log_warn(&format!(
+                                "clip\t超大图片拒收录\t{width}×{height}"
+                            ));
+                            return CallbackResult::Next;
+                        }
                         let _ = self.img_tx.try_send(ImageTask {
                             rgba: img.bytes.into_owned(),
-                            width: img.width as u32,
-                            height: img.height as u32,
+                            width,
+                            height,
                         });
                     }
                     CallbackResult::Next
@@ -237,7 +274,7 @@ mod tests {
     #[test]
     fn 图片队列worker入库() {
         let conn = mem_db();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<ImageTask>(4);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ImageTask>(IMAGE_QUEUE_DEPTH);
         let rgba: Vec<u8> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         tx.send(ImageTask {
             rgba: rgba.clone(),
@@ -246,9 +283,13 @@ mod tests {
         })
         .expect("send");
         drop(tx);
-        let conn = image_store_loop(conn, rx);
+        let dir = std::env::temp_dir().join(format!("zap-watcher-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = image_store_loop(conn, rx, crate::providers::clipstore::ImageStore::new(&dir));
         let items = super::super::clipimage::search_recent(&conn, 10);
         assert_eq!(items.len(), 1, "worker 应把队列里的图片入库");
         assert!(items[0].2.id.starts_with("clipimg:"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

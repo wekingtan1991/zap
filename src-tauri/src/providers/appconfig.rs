@@ -53,6 +53,13 @@ pub const KEY_VAULT_LAST_EXPORT: &str = "vault_last_export";
 /// 刻意不进设置页与 configfile 导入导出——这是机器本地状态而非用户偏好，
 /// 配置导入到新机器后重新引导一次是合理行为
 pub const KEY_FIRST_RUN_DONE: &str = "first_run_done";
+/// 剪贴板图片存储模式（#26-A）。取值：
+/// - `file`（默认）：全图字节外置到内容寻址文件仓库，库里只留 hash/size/缩略图/路径
+/// - `inline`：全图字节留在 BLOB 列（旧形态，回退通道）
+///
+/// 切到 inline 后由后台维护线程把外置文件搬回库里（zap 不再依赖图片目录）
+pub const KEY_IMAGE_STORE: &str = "image_store";
+pub const DEFAULT_IMAGE_STORE: &str = "file";
 
 pub fn init_table(conn: &Connection) {
     let _ = conn.execute_batch(
@@ -102,6 +109,8 @@ pub struct ConfigSettings {
     pub clip_enabled: Option<bool>,
     pub clip_max: Option<i64>,
     pub clip_autopaste: Option<bool>,
+    /// 图片存储模式（#26-A）：file = 外置内容寻址文件，inline = 留库内
+    pub image_store: Option<String>,
     pub stage_max: Option<i64>,
     pub stagedrop_enabled: Option<bool>,
     pub stagedrop_open_panel: Option<bool>,

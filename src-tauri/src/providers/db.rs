@@ -3,26 +3,128 @@
 //! 全部收拢在此（原散落两处：engine 装配调 vault/appconfig/apps/stage 四个
 //! init，clipimage 的 init 藏在 clipboard::open_db 内部）。打开即完整 schema，
 //! 引擎/监听/图片 worker 三路连接口径一致
+//!
+//! #26-A 的三处治理：
+//! - **quick_check 降频**：全库结构校验按「上次是否干净退出 + 距上次校验
+//!   多久」决定要不要做。进程内三个连接只查一次；跨进程靠 clean_exit 标记，
+//!   崩溃/断电后必查（那正是坏库最容易出现的时候）
+//! - **写冲突可观测**：`database is locked` 计数进诊断，写路径带退避重试
+//! - **空间可回收**：新库开 `auto_vacuum=INCREMENTAL`，配合后台增量回收，
+//!   库文件不再随长期使用无界增长
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rusqlite::Connection;
 
 use super::util::now_ms;
 
+/// 共享连接（UI 侧）的 busy_timeout：写冲突时最多等 1.5s 快速失败
+const BUSY_TIMEOUT_UI_MS: i64 = 1500;
+/// 后台写连接（监听 / 图片 worker）的 busy_timeout：后台线程等得起，
+/// 宁可多等一会儿也别把剪贴板条目丢掉（#26 现场：4 次 database is locked）
+const BUSY_TIMEOUT_WRITER_MS: i64 = 5000;
+
+/// 写冲突累计次数（进诊断）：任何一次 SQLITE_BUSY/LOCKED 都计
+static LOCK_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// 写冲突累计次数（诊断读）
+pub fn lock_error_count() -> u64 {
+    LOCK_ERRORS.load(Ordering::Relaxed)
+}
+
+/// 是否写冲突（SQLITE_BUSY / SQLITE_LOCKED）
+pub fn is_busy(e: &rusqlite::Error) -> bool {
+    match e {
+        rusqlite::Error::SqliteFailure(err, _) => {
+            err.code == rusqlite::ErrorCode::DatabaseBusy
+                || err.code == rusqlite::ErrorCode::DatabaseLocked
+        }
+        _ => false,
+    }
+}
+
+/// 写操作退避重试：写冲突时按 20/60/150ms 递增退避再试。
+/// 只给后台写路径用（监听入库、图片入库）——UI 侧共享连接宁可快速失败，
+/// 让用户重试，也不愿让一个命令把搜索排队（#25 锁纪律）。
+/// 每次冲突都计入诊断计数
+pub fn write_retry<T>(mut op: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    const BACKOFF_MS: [u64; 4] = [0, 20, 60, 150];
+    let mut last: Option<rusqlite::Error> = None;
+    for ms in BACKOFF_MS {
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if !is_busy(&e) {
+                    return Err(e);
+                }
+                LOCK_ERRORS.fetch_add(1, Ordering::Relaxed);
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None)
+    }))
+}
+
+/// 健康检查的跨进程标记键（存 app_settings）
+const KEY_CLEAN_EXIT: &str = "db_clean_exit";
+const KEY_CHECKED_MS: &str = "db_checked_ms";
+const KEY_CHECKED_BYTES: &str = "db_checked_bytes";
+/// 两次全库 quick_check 的最小间隔：24h 内且上次干净退出 → 跳过
+const HEALTH_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// 进程内健康决策缓存：三个连接只查一次，且决策结果在进程内共享
+struct HealthCache {
+    /// 本进程是否已做过决策
+    decided: bool,
+}
+static HEALTH: Mutex<HealthCache> = Mutex::new(HealthCache { decided: false });
+
+/// 打开连接（UI 口径：busy_timeout 1.5s）
 pub fn open_db(path: &Path) -> Result<Connection, String> {
+    open_db_with(path, BUSY_TIMEOUT_UI_MS)
+}
+
+/// 打开连接（后台写口径：busy_timeout 5s）。监听与图片 worker 用这个——
+/// 它们是后台线程，等得起，且丢一条剪贴板比多等 3 秒更糟
+pub fn open_db_writer(path: &Path) -> Result<Connection, String> {
+    open_db_with(path, BUSY_TIMEOUT_WRITER_MS)
+}
+
+fn open_db_with(path: &Path, busy_timeout_ms: i64) -> Result<Connection, String> {
+    // 新库（文件不存在或为空）开 auto_vacuum=INCREMENTAL：删行释放的页会被
+    // 增量回收，库文件不再只增不减。必须在建表之前设置才生效；
+    // 存量库转换需要一次 VACUUM，交给后台维护线程做（见 maintenance.rs）
+    let fresh = !path.exists()
+        || std::fs::metadata(path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
-    conn.execute_batch(
+    if fresh {
+        // 必须在任何写动作（含 journal_mode=WAL 的头改写）之前设置，
+        // 否则 auto_vacuum 模式来不及写进库头就固化了
+        let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
+    }
+    conn.execute_batch(&format!(
         // busy_timeout 显式化（评审 P1-07）：rusqlite 默认已是 5000ms，但那是
-        // 隐式依赖——显式设 1500ms 把「写-写冲突时最多等 1.5s」变成明文契约，
-        // 宁可主线程命令快败重试，不让同步命令被 16MB 大图事务拖满 5 秒。
-        // 放在 journal_mode 之前，让 WAL 设置本身也受保护。
+        // 隐式依赖——显式设 {busy_timeout_ms}ms 把「写-写冲突时最多等」变成明文
+        // 契约。放在 journal_mode 之前，让 WAL 设置本身也受保护。
         // synchronous=NORMAL 是 WAL 模式推荐值（评审 P1-08）：fsync 只在
         // checkpoint 时发生，断电最多丢最后事务、库不损坏
-        "PRAGMA busy_timeout=1500;
+        "PRAGMA busy_timeout={busy_timeout_ms};
          PRAGMA journal_mode=WAL;
-         PRAGMA synchronous=NORMAL;
-         CREATE TABLE IF NOT EXISTS clipboard_history (
+         PRAGMA synchronous=NORMAL;"
+    ))
+    .map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS clipboard_history (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              content TEXT NOT NULL UNIQUE,
              created_at INTEGER NOT NULL
@@ -48,7 +150,7 @@ fn init_all(conn: &Connection) {
 }
 
 /// 当前 schema 版本：每次破坏性/加列演进 +1，对应 migrate 里的 `v < N` 步骤
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// schema 迁移器（评审 P1-14）：PRAGMA user_version 单向递增，BEGIN IMMEDIATE
 /// 内重读版本 → 按 `v < N` 逐步执行 → 写回 → commit。三个连接（engine/监听/
@@ -82,6 +184,16 @@ fn migrate(conn: &Connection) -> Result<(), String> {
             )
             .map_err(|e| format!("物化列迁移失败: {e}"))?;
         }
+        if v < 3 {
+            // 步骤 3（v2→v3，#26-A）：图片全图字节外置到内容寻址文件仓库，
+            // 库里只留 hash/size/缩略图/相对路径。path 为空 = 字节仍在 BLOB
+            // 列（迁移未完成或回退模式），读路径两种都认——列加了就不怕半新半旧
+            // 新库建表已含该列（clipimage::init_table），ALTER 会因重复列失败，
+            // 失败可忽略（同旧版语义）
+            let _ = conn.execute_batch(
+                "ALTER TABLE clipboard_images ADD COLUMN path TEXT NOT NULL DEFAULT ''",
+            );
+        }
         conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -102,7 +214,16 @@ fn migrate(conn: &Connection) -> Result<(), String> {
 /// SearchEngine::new 与两个监听线程都走这里：主路径自愈后，后启动的
 /// watcher 打开的已是新库。重建再失败只能是磁盘/权限级故障，向上传错误。
 pub fn open_db_resilient(path: &Path) -> Result<Connection, String> {
-    match try_open_checked(path) {
+    resilient_with(path, false)
+}
+
+/// 带损坏自愈的打开（后台写口径：busy_timeout 5s）
+pub fn open_db_resilient_writer(path: &Path) -> Result<Connection, String> {
+    resilient_with(path, true)
+}
+
+fn resilient_with(path: &Path, writer: bool) -> Result<Connection, String> {
+    match try_open_checked(path, writer) {
         Ok(conn) => Ok(conn),
         Err(why) => {
             super::diag::log(&format!(
@@ -110,7 +231,12 @@ pub fn open_db_resilient(path: &Path) -> Result<Connection, String> {
                 path.display()
             ));
             quarantine_db(path);
-            open_db(path).map_err(|e| {
+            let reopened = if writer {
+                open_db_writer(path)
+            } else {
+                open_db(path)
+            };
+            reopened.map_err(|e| {
                 super::diag::log(&format!("db\t隔离后重建仍失败\t{e}\t{}", path.display()));
                 format!("隔离重建仍失败: {e}（原始问题: {why}）")
             })
@@ -118,14 +244,91 @@ pub fn open_db_resilient(path: &Path) -> Result<Connection, String> {
     }
 }
 
-fn try_open_checked(path: &Path) -> Result<Connection, String> {
-    let conn = open_db(path).map_err(|e| e.to_string())?;
+/// 是否需要做全库 quick_check（#26-A 降频核心）。
+///
+/// 判据三条同时成立才跳过：
+/// 1. 进程内还没做过决策（三个连接只查一次）
+/// 2. 上次进程是干净退出的（崩溃/断电后必查——坏库正是在那时产生）
+/// 3. 距上次校验不到 24h，且库文件没有变小（变小 = 文件被外部换过）
+///
+/// 纯函数式判据（便于单测锁定语义）：传标记值返回是否要查
+pub fn health_check_needed(
+    clean_exit: bool,
+    checked_ms: i64,
+    checked_bytes: u64,
+    now_ms: i64,
+    size: u64,
+) -> bool {
+    if !clean_exit {
+        return true;
+    }
+    if checked_ms <= 0 || now_ms.saturating_sub(checked_ms) >= HEALTH_TTL_MS {
+        return true;
+    }
+    // 库文件变小 = 被外部替换/截断过，之前那次校验不再代表当前文件
+    size < checked_bytes
+}
+
+fn try_open_checked(path: &Path, writer: bool) -> Result<Connection, String> {
+    let conn = if writer {
+        open_db_writer(path)
+    } else {
+        open_db(path)
+    }?;
+    // 决策一次（进程内共享）：三个连接各查一次 = 三遍全库扫描，
+    // 172MB 库在机械盘上是秒级开销
+    let decided = {
+        let mut cache = HEALTH.lock().expect("health cache poisoned");
+        if cache.decided {
+            true
+        } else {
+            cache.decided = true;
+            false
+        }
+    };
+    if decided {
+        mark_running(&conn);
+        return Ok(conn);
+    }
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let clean_exit = super::appconfig::get(&conn, KEY_CLEAN_EXIT).as_deref() == Some("1");
+    let checked_ms = super::appconfig::get(&conn, KEY_CHECKED_MS)
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let checked_bytes = super::appconfig::get(&conn, KEY_CHECKED_BYTES)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if !health_check_needed(clean_exit, checked_ms, checked_bytes, now_ms(), size) {
+        // 跳过全库校验：本次仍是「运行中」标记（clean_exit=0），
+        // 下次干净退出后再置 1
+        mark_running(&conn);
+        return Ok(conn);
+    }
     // quick_check 轻量校验（B-tree 结构级，不读全量数据）；非 "ok" 一律按坏库处理
     match conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)) {
-        Ok(s) if s == "ok" => Ok(conn),
+        Ok(s) if s == "ok" => {
+            let _ = super::appconfig::set(&conn, KEY_CHECKED_MS, &now_ms().to_string());
+            let _ = super::appconfig::set(&conn, KEY_CHECKED_BYTES, &size.to_string());
+            mark_running(&conn);
+            Ok(conn)
+        }
         Ok(s) => Err(format!("quick_check: {s}")),
         Err(e) => Err(format!("quick_check 执行失败: {e}")),
     }
+}
+
+/// 标记「本次进程运行中」（干净退出标记置 0）。标记写失败不影响启动。
+/// 已是 0 时不重写——维护线程每轮都会开连接，无谓的写事务没有意义
+fn mark_running(conn: &Connection) {
+    if super::appconfig::get(conn, KEY_CLEAN_EXIT).as_deref() != Some("0") {
+        let _ = super::appconfig::set(conn, KEY_CLEAN_EXIT, "0");
+    }
+}
+
+/// 标记「本次进程干净退出」（下次启动可据此决定要不要全库校验）。
+/// 由退出路径调用；写失败只是让下次多做一次校验，无副作用
+pub fn mark_clean_exit(conn: &Connection) {
+    let _ = super::appconfig::set(conn, KEY_CLEAN_EXIT, "1");
 }
 
 /// 坏库三件套改名隔离。Windows 下文件被占用时改名失败，尽力而为逐个处理：
@@ -227,6 +430,119 @@ mod tests {
             kept, b"this is definitely not a sqlite database",
             "现场字节原样"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 新库开增量回收模式（#26-A）：删行释放的页会被回收，库文件不再只增不减。
+    /// 存量库要转换得跑 VACUUM（后台维护线程做）
+    #[test]
+    fn 新库开增量回收模式() {
+        let dir = fresh_dir("zap-avtest");
+        let db = dir.join("zap.db");
+        let conn = open_db(&db).expect("建库");
+        let mode: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 2, "新库应为 INCREMENTAL（2）");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #26-A：quick_check 降频判据。崩溃后必查、干净退出且 24h 内可跳过、
+    /// 库文件变小（被换过）必查
+    #[test]
+    fn 健康检查降频判据() {
+        let now = 1_000_000_000i64;
+        // 干净退出 + 刚查过 + 文件没变小 → 跳过
+        assert!(!health_check_needed(true, now - 1000, 1000, now, 1000));
+        // 上次不是干净退出（崩溃/断电）→ 必查
+        assert!(health_check_needed(false, now - 1000, 1000, now, 1000));
+        // 距上次校验超过 24h → 必查
+        assert!(health_check_needed(
+            true,
+            now - HEALTH_TTL_MS - 1,
+            1000,
+            now,
+            1000
+        ));
+        // 从没查过（checked_ms=0）→ 必查
+        assert!(health_check_needed(true, 0, 1000, now, 1000));
+        // 库文件变小（被外部替换/截断）→ 必查
+        assert!(health_check_needed(true, now - 1000, 5000, now, 1000));
+    }
+
+    /// #26-A：写冲突退避重试——前两次 BUSY、第三次成功；冲突计入诊断计数
+    #[test]
+    fn 写冲突退避重试() {
+        let mut attempts = 0;
+        let before = lock_error_count();
+        let r = write_retry(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    None,
+                ))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(r.unwrap(), 42);
+        assert_eq!(attempts, 3, "第三次才成功");
+        assert!(lock_error_count() >= before + 2, "冲突次数应计入诊断");
+    }
+
+    /// 非写冲突错误不重试（原样上抛）
+    #[test]
+    fn 非冲突错误不重试() {
+        let mut attempts = 0;
+        let r: rusqlite::Result<()> = write_retry(|| {
+            attempts += 1;
+            Err(rusqlite::Error::InvalidQuery)
+        });
+        assert!(r.is_err());
+        assert_eq!(attempts, 1, "非 BUSY 错误不该重试");
+    }
+
+    /// schema v3：图片表带 path 列（外置相对路径），新库与旧库升级后一致
+    #[test]
+    fn 图片表带外置路径列() {
+        let dir = fresh_dir("zap-v3test");
+        let db = dir.join("zap.db");
+        // 造 v2 旧库：图片表无 path 列
+        {
+            let raw = rusqlite::Connection::open(&db).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE clipboard_images (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     sha256 TEXT NOT NULL UNIQUE,
+                     width INTEGER NOT NULL, height INTEGER NOT NULL,
+                     size INTEGER NOT NULL, data BLOB NOT NULL, thumb BLOB NOT NULL,
+                     created_at INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO clipboard_images(sha256,width,height,size,data,thumb,created_at)
+                     VALUES('h',1,1,1,X'00',X'00',1);
+                 PRAGMA user_version=2;",
+            )
+            .unwrap();
+        }
+        let conn = open_db(&db).expect("v2 旧库应平滑升级");
+        let path: String = conn
+            .query_row(
+                "SELECT path FROM clipboard_images WHERE sha256='h'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(path, "", "旧行未迁移前 path 为空（字节仍在 BLOB）");
+        let cols: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('clipboard_images') WHERE name='path'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cols, 1, "path 列必须存在");
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
