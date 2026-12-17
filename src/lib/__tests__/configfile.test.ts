@@ -16,6 +16,7 @@ const current: SettingsSnapshot = {
   clipEnabled: true,
   clipMax: 500,
   clipAutoPaste: true,
+  imageStore: "file",
   stageMax: 50,
   stagedropEnabled: true,
   stagedropOpenPanel: false,

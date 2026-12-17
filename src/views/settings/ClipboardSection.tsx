@@ -15,6 +15,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Section } from "./Section";
+import { IMAGE_STORE_CHOICES, IMAGE_STORE_LABELS } from "@/lib/configfile";
 import type { AppSettings } from "./types";
 
 interface Props {
@@ -80,6 +81,36 @@ export function ClipboardSection({ st, setSt }: Props) {
             <SelectItem value="500">500</SelectItem>
             <SelectItem value="1000">1000</SelectItem>
             <SelectItem value="5000">5000</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="flex min-h-[42px] items-center justify-between gap-3">
+        <span className="flex min-w-0 flex-col gap-px">
+          <Label htmlFor="set-image-store" className="text-[13px] font-normal text-foreground">
+            图片存储
+          </Label>
+          <span className="text-[11px] leading-snug text-muted-foreground">
+            外置：图片存独立文件，数据库只留索引（库体积不再随截图膨胀）；
+            存库内：图片留在数据库里（兼容旧行为，切换后由后台线程最长 5
+            分钟内搬回）
+          </span>
+        </span>
+        <Select
+          value={st.imageStore ?? "file"}
+          disabled={!st.clipEnabled}
+          onValueChange={(v) =>
+            setSt((s) => (s ? { ...s, imageStore: v } : s))
+          }
+        >
+          <SelectTrigger id="set-image-store" className="h-[30px] w-[126px]">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {IMAGE_STORE_CHOICES.map((v) => (
+              <SelectItem key={v} value={v}>
+                {IMAGE_STORE_LABELS[v]}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
       </div>

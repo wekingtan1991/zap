@@ -30,6 +30,8 @@ pub(crate) struct AppSettingsDto {
     clip_max: i64,
     /// 剪贴板条目选中后自动粘贴到原窗口
     clip_autopaste: bool,
+    /// 剪贴板图片存储模式：file = 外置内容寻址文件，inline = 留库内（#26-A）
+    image_store: String,
     /// 中转站未固定条目容量上限
     stage_max: i64,
     /// 全局拖拽落区条开关
@@ -73,6 +75,9 @@ fn build_app_settings(
         clip_enabled: crate::providers::clipboard::CLIP_ENABLED.load(Ordering::Relaxed),
         clip_max: crate::providers::clipboard::RETENTION_LIMIT.load(Ordering::Relaxed),
         clip_autopaste: crate::providers::clipboard::PASTE_TO_PREV.load(Ordering::Relaxed),
+        image_store: engine
+            .get_setting(crate::providers::appconfig::KEY_IMAGE_STORE)
+            .unwrap_or_else(|| crate::providers::appconfig::DEFAULT_IMAGE_STORE.to_string()),
         stage_max: crate::providers::stage::CAP.load(Ordering::Relaxed),
         stagedrop_enabled: crate::providers::stagedrop::STAGEDROP_ENABLED.load(Ordering::Relaxed),
         stagedrop_open_panel: crate::providers::stagedrop::STAGEDROP_OPEN_PANEL
@@ -179,6 +184,8 @@ pub(crate) fn save_settings(
     clip_enabled: bool,
     clip_max: i64,
     clip_autopaste: Option<bool>,
+    // Option 容错：半新半旧的会话（前端未带上新键）保存时不再整单被拒
+    image_store: Option<String>,
     // Option 容错：半新半旧的会话（前端未带上新键）保存时不再整单被拒
     stage_max: Option<i64>,
     stagedrop_enabled: Option<bool>,
@@ -363,6 +370,18 @@ pub(crate) fn save_settings(
         crate::providers::appconfig::KEY_EVERYTHING_AUTOSTART,
         if everything_autostart { "1" } else { "0" }.into(),
     ));
+    // 图片存储模式（#26-A）：合法性判定统一走 clipimage::StoreMode（别处不再
+    // 各写一套）。非法值不落库——不能拿脏数据覆盖用户已有的设置。
+    // 切到 inline 后由后台维护线程把外置文件搬回库里（回退通道）
+    if let Some(mode) = image_store
+        .as_deref()
+        .and_then(crate::providers::clipimage::StoreMode::parse_strict)
+    {
+        kvs.push((
+            crate::providers::appconfig::KEY_IMAGE_STORE,
+            mode.as_str().to_string(),
+        ));
+    }
     state.engine.set_many(&kvs)?;
     // 插件开关：逐个写存档并同步原子量（未知 id 直接报错，防前端脏数据静默丢失）
     for p in &plugins {
@@ -410,6 +429,7 @@ fn config_settings_from(dto: &AppSettingsDto) -> crate::providers::appconfig::Co
         clip_enabled: Some(dto.clip_enabled),
         clip_max: Some(dto.clip_max),
         clip_autopaste: Some(dto.clip_autopaste),
+        image_store: Some(dto.image_store.clone()),
         stage_max: Some(dto.stage_max),
         stagedrop_enabled: Some(dto.stagedrop_enabled),
         stagedrop_open_panel: Some(dto.stagedrop_open_panel),
@@ -532,6 +552,7 @@ mod tests {
             clip_enabled: false,
             clip_max: 0,
             clip_autopaste: true,
+            image_store: "file".into(),
             stage_max: 0,
             stagedrop_enabled: true,
             stagedrop_open_panel: false,
@@ -557,6 +578,7 @@ mod tests {
                 "clipMax",
                 "everythingAutostart",
                 "hotkey",
+                "imageStore",
                 "panelTransparency",
                 "plugins",
                 "pwdClearSecs",

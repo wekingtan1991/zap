@@ -205,9 +205,227 @@ fn write_dibv5(payload: &[u8]) -> Result<(), String> {
     }
 }
 
+/// 剪贴板格式号（Win32 CLIPBOARD_FORMATS）：CF_DIB=8、CF_DIBV5=17
+const CF_DIB: u32 = 8;
+const CF_DIBV5: u32 = 17;
+
+/// 抓取格式优先级：CF_DIBV5 优先（现代应用写图的常见形态，保真还原更有意义），
+/// 其次 CF_DIB
+const CAPTURE_FORMATS: [u32; 2] = [CF_DIBV5, CF_DIB];
+
+/// DIB 载荷的头部尺寸：CF_DIB 是 BITMAPINFOHEADER(40B)，CF_DIBV5 是
+/// BITMAPV5HEADER(124B)。未知格式返回 None
+fn dib_header_size(format: u32) -> Option<usize> {
+    match format {
+        CF_DIB => Some(40),
+        CF_DIBV5 => Some(124),
+        _ => None,
+    }
+}
+
+/// 载荷是否可用：头部尺寸自洽。读回来时校验，避免把截断的字节写回剪贴板
+/// （写坏了用户的剪贴板比不还原更糟）
+fn dib_payload_ok(format: u32, payload: &[u8]) -> bool {
+    match dib_header_size(format) {
+        Some(h) => payload.len() >= h,
+        None => false,
+    }
+}
+
+/// 图片现场（超级面板热键路径保存剪贴板原图用）
+///
+/// - `Raw`：剪贴板里的 DIB 字节原样保存。**不解码**——arboard 的 get_image
+///   会把 DIB 转成 RGBA，4K 图同时持有「DIB 副本 + RGBA 缓冲」（≈66MB），
+///   峰值翻倍；原样保存只有一份字节，写回还逐字节保真
+/// - `Rgba`：回退形态。剪贴板只有 CF_BITMAP 等非常规格式时走 arboard 的
+///   RGBA 路径（解码不可避免，但那是少数情况）
+pub enum ImageSnapshot {
+    Raw {
+        format: u32,
+        payload: Vec<u8>,
+    },
+    Rgba {
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+}
+
+/// 抓取剪贴板里的图片现场：优先原样 DIB，失败回退 RGBA
+#[cfg(windows)]
+pub fn capture_image_snapshot() -> Option<ImageSnapshot> {
+    if let Some(snap) = capture_image_raw() {
+        return Some(snap);
+    }
+    // 回退：arboard 读图（CF_BITMAP 等非常规格式）
+    arboard::Clipboard::new()
+        .and_then(|mut cb| cb.get_image())
+        .ok()
+        .map(|img| ImageSnapshot::Rgba {
+            width: img.width,
+            height: img.height,
+            rgba: img.bytes.into_owned(),
+        })
+}
+
+/// 非 Windows 平台无原图概念
+#[cfg(not(windows))]
+pub fn capture_image_snapshot() -> Option<ImageSnapshot> {
+    None
+}
+
+/// 原样抓取剪贴板里的 DIB 字节（不解码）
+#[cfg(windows)]
+fn capture_image_raw() -> Option<ImageSnapshot> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut out = None;
+        // CF_DIBV5 优先：它是现代应用写图的常见形态，保真还原更有意义
+        for fmt in CAPTURE_FORMATS {
+            let Ok(handle) = GetClipboardData(fmt) else {
+                continue;
+            };
+            let hglobal = HGLOBAL(handle.0);
+            let size = GlobalSize(hglobal);
+            if size == 0 {
+                continue;
+            }
+            let ptr = GlobalLock(hglobal);
+            if ptr.is_null() {
+                continue;
+            }
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
+            let _ = GlobalUnlock(hglobal);
+            // 头部尺寸不自洽 = 截断/异常载荷，别把它当成有效图片还原回去
+            if !dib_payload_ok(fmt, &bytes) {
+                continue;
+            }
+            out = Some(ImageSnapshot::Raw {
+                format: fmt,
+                payload: bytes,
+            });
+            break;
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// 还原剪贴板里的图片现场
+#[cfg(windows)]
+pub fn restore_image_snapshot(snap: &ImageSnapshot) -> Result<(), String> {
+    match snap {
+        ImageSnapshot::Raw { format, payload } => restore_image_raw(*format, payload),
+        ImageSnapshot::Rgba {
+            width,
+            height,
+            rgba,
+        } => set_image_dib(*width, *height, rgba),
+    }
+}
+
+/// 非 Windows 平台无原图可还原
+#[cfg(not(windows))]
+pub fn restore_image_snapshot(_snap: &ImageSnapshot) -> Result<(), String> {
+    Err("该平台不支持还原剪贴板图片".into())
+}
+
+/// 原样写回剪贴板图片（与抓取时同一格式），带退避重试
+#[cfg(windows)]
+fn restore_image_raw(format: u32, payload: &[u8]) -> Result<(), String> {
+    const BACKOFF_MS: [u64; 5] = [0, 20, 50, 100, 200];
+    let mut last = String::new();
+    for ms in BACKOFF_MS {
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        match write_raw(format, payload) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// 单次原样写入：Open → Empty → GlobalAlloc+copy → SetClipboardData(原格式)
+#[cfg(windows)]
+fn write_raw(format: u32, payload: &[u8]) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    unsafe {
+        OpenClipboard(None).map_err(|e| format!("打开剪贴板失败：{e}"))?;
+        if let Err(e) = EmptyClipboard() {
+            let _ = CloseClipboard();
+            return Err(format!("清空剪贴板失败：{e}"));
+        }
+        let h = match GlobalAlloc(GMEM_MOVEABLE, payload.len()) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = CloseClipboard();
+                return Err(format!("分配剪贴板内存失败：{e}"));
+            }
+        };
+        let p = GlobalLock(h);
+        if p.is_null() {
+            let _ = GlobalFree(Some(h));
+            let _ = CloseClipboard();
+            return Err("GlobalLock 失败".into());
+        }
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), p.cast(), payload.len());
+        let _ = GlobalUnlock(h);
+        match SetClipboardData(format, Some(HANDLE(h.0))) {
+            Ok(_) => {
+                let _ = CloseClipboard();
+                Ok(())
+            }
+            Err(e) => {
+                let _ = GlobalFree(Some(h));
+                let _ = CloseClipboard();
+                Err(format!("写入剪贴板失败：{e}"))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dib载荷校验按格式头部尺寸() {
+        assert_eq!(
+            dib_header_size(CF_DIB),
+            Some(40),
+            "CF_DIB 是 BITMAPINFOHEADER"
+        );
+        assert_eq!(
+            dib_header_size(CF_DIBV5),
+            Some(124),
+            "CF_DIBV5 是 BITMAPV5HEADER"
+        );
+        assert_eq!(dib_header_size(999), None, "未知格式没有头部尺寸");
+        // 自洽：头部够大
+        assert!(dib_payload_ok(CF_DIB, &[0u8; 40]));
+        assert!(dib_payload_ok(CF_DIBV5, &[0u8; 124]));
+        // 截断的载荷不可用（写回剪贴板会写坏用户的剪贴板）
+        assert!(!dib_payload_ok(CF_DIB, &[0u8; 39]));
+        assert!(!dib_payload_ok(CF_DIBV5, &[0u8; 123]));
+        assert!(!dib_payload_ok(999, &[0u8; 200]));
+    }
+
+    #[test]
+    fn 抓取格式优先dibv5() {
+        assert_eq!(CAPTURE_FORMATS[0], CF_DIBV5, "现代应用多写 DIBV5");
+        assert_eq!(CAPTURE_FORMATS[1], CF_DIB);
+    }
 
     #[test]
     fn dibv5字节布局与行序翻转() {

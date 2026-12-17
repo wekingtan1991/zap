@@ -61,6 +61,9 @@ pub struct SearchEngine {
     /// 按插件槽位对齐的 in-flight 占用标记：上一请求的慢源仍在后台时，
     /// 新请求直接跳过该源（快批立即返回），旧慢批携旧 requestId 到达后被前端丢弃
     in_flight: Vec<Arc<AtomicBool>>,
+    /// 剪贴板图片外置仓库（#26-A）：全图字节在文件里，库里只留路径。
+    /// 读图片时先取行（锁内纯 DB）再读文件（锁外），磁盘 IO 不占共享锁
+    images: clipstore::ImageStore,
 }
 
 /// 等共享连接锁的告警阈值（ms，#25）：超过即说明连接被长事务占住，
@@ -198,6 +201,7 @@ impl SearchEngine {
             plugins,
             pool,
             in_flight,
+            images: clipstore::ImageStore::from_db_path(db_path),
         }
     }
 

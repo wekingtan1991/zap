@@ -561,11 +561,11 @@ pub(crate) async fn clipimg_preview(
             .ok_or_else(|| "该条剪贴板图片已被清理".to_string())?;
         let preview = crate::providers::clipimage::preview_png(&m.png)?;
         Ok(ClipImagePreview {
-            width: m.width,
-            height: m.height,
-            size: m.size,
-            created_at: m.created_at,
-            pinned: m.pinned,
+            width: m.row.width,
+            height: m.row.height,
+            size: m.row.size,
+            created_at: m.row.created_at,
+            pinned: m.row.pinned,
             png_base64: base64::engine::general_purpose::STANDARD.encode(preview),
         })
     })?

@@ -21,6 +21,7 @@ export function normalizeSettings(res: AppSettings): AppSettings {
   return {
     ...res,
     clipAutoPaste: res.clipAutoPaste ?? true,
+    imageStore: res.imageStore ?? "file",
     stageMax: res.stageMax ?? 50,
     stagedropEnabled: res.stagedropEnabled ?? true,
     stagedropOpenPanel: res.stagedropOpenPanel ?? false,

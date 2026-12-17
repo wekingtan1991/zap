@@ -27,6 +27,8 @@ export interface AppSettings {
   clipMax: number;
   /// 剪贴板条目选中后自动粘贴到原窗口
   clipAutoPaste: boolean;
+  /// 剪贴板图片存储模式：file = 外置内容寻址文件，inline = 留库内（#26-A）
+  imageStore: string;
   /// 中转站未固定条目容量上限
   stageMax: number;
   /// 全局拖拽落区条开关

@@ -167,6 +167,7 @@ export function SettingsView({ updater, focusRef, onClose }: Props) {
         clipEnabled: st.clipEnabled,
         clipMax: st.clipMax,
         clipAutoPaste: st.clipAutoPaste ?? true,
+        imageStore: st.imageStore ?? "file",
         stageMax: st.stageMax,
         stagedropEnabled: st.stagedropEnabled ?? true,
         stagedropOpenPanel: st.stagedropOpenPanel ?? false,

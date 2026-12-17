@@ -25,6 +25,7 @@ export interface ConfigFilePayload {
     clipEnabled: boolean | null;
     clipMax: number | null;
     clipAutoPaste: boolean | null;
+    imageStore: string | null;
     stageMax: number | null;
     stagedropEnabled: boolean | null;
     stagedropOpenPanel: boolean | null;
@@ -49,6 +50,7 @@ export interface SettingsSnapshot {
   clipEnabled: boolean;
   clipMax: number;
   clipAutoPaste: boolean;
+  imageStore: string;
   stageMax: number;
   stagedropEnabled: boolean;
   stagedropOpenPanel: boolean;
@@ -67,6 +69,13 @@ export const CLIP_MAX_CHOICES = [100, 500, 1000, 5000];
 export const STAGE_MAX_CHOICES = [30, 50, 100, 200];
 export const PWD_CLEAR_CHOICES = [0, 30, 45, 60];
 const APPEARANCE_CHOICES = ["dark", "light", "system"];
+/// 图片存储模式（后端 clipimage::StoreMode 的线协议值）
+export const IMAGE_STORE_CHOICES: readonly string[] = ["file", "inline"];
+/// 各模式的界面文案（设置页与导入合并共用一份，避免两处各写一套）
+export const IMAGE_STORE_LABELS: Record<string, string> = {
+  file: "外置文件",
+  inline: "存库内",
+};
 /// 落区条停靠角（后端 stagedrop::Corner 的线协议值）
 export const STAGEDROP_POSITION_CHOICES = [
   "bottom_right",
@@ -98,6 +107,11 @@ export function mergeImportedConfig<T extends SettingsSnapshot>(
     STAGEDROP_POSITION_CHOICES.includes(c.stagedropPosition)
       ? c.stagedropPosition
       : current.stagedropPosition;
+  const imageStore =
+    typeof c?.imageStore === "string" &&
+    IMAGE_STORE_CHOICES.includes(c.imageStore)
+      ? c.imageStore
+      : current.imageStore;
   return {
     ...current,
     hotkey: hotkey(c?.hotkey, current.hotkey),
@@ -108,6 +122,7 @@ export function mergeImportedConfig<T extends SettingsSnapshot>(
     clipEnabled: bool(c?.clipEnabled, current.clipEnabled),
     clipMax: num(c?.clipMax, CLIP_MAX_CHOICES, current.clipMax),
     clipAutoPaste: bool(c?.clipAutoPaste, current.clipAutoPaste),
+    imageStore,
     stageMax: num(c?.stageMax, STAGE_MAX_CHOICES, current.stageMax),
     stagedropEnabled: bool(c?.stagedropEnabled, current.stagedropEnabled),
     stagedropOpenPanel: bool(c?.stagedropOpenPanel, current.stagedropOpenPanel),
