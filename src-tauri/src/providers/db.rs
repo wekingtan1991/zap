@@ -13,8 +13,7 @@
 //!   库文件不再随长期使用无界增长
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -29,6 +28,16 @@ const BUSY_TIMEOUT_WRITER_MS: i64 = 5000;
 
 /// 写冲突累计次数（进诊断）：任何一次 SQLITE_BUSY/LOCKED 都计
 static LOCK_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// 最近一次写库时间（Unix 毫秒）：write_retry 成功后更新。
+/// 供后台维护线程判断「当前空闲」——整库 VACUUM 会独占写锁，
+/// 不该在用户正忙着复制粘贴时把它塞进去
+static LAST_WRITE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// 最近一次写库时间（Unix 毫秒；0 = 本次进程还没写过）
+pub fn last_write_ms() -> u64 {
+    LAST_WRITE_MS.load(Ordering::Relaxed)
+}
 
 /// 写冲突累计次数（诊断读）
 pub fn lock_error_count() -> u64 {
@@ -58,7 +67,12 @@ pub fn write_retry<T>(mut op: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::
             std::thread::sleep(Duration::from_millis(ms));
         }
         match op() {
-            Ok(v) => return Ok(v),
+            Ok(v) => {
+                // 记下最近写库时刻：后台维护据此判断是否空闲（整库 VACUUM
+                // 独占写锁，不能撞上用户正在录入）
+                LAST_WRITE_MS.store(now_ms() as u64, Ordering::Relaxed);
+                return Ok(v);
+            }
             Err(e) => {
                 if !is_busy(&e) {
                     return Err(e);
@@ -80,12 +94,17 @@ const KEY_CHECKED_BYTES: &str = "db_checked_bytes";
 /// 两次全库 quick_check 的最小间隔：24h 内且上次干净退出 → 跳过
 const HEALTH_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// 进程内健康决策缓存：三个连接只查一次，且决策结果在进程内共享
-struct HealthCache {
-    /// 本进程是否已做过决策
-    decided: bool,
-}
-static HEALTH: Mutex<HealthCache> = Mutex::new(HealthCache { decided: false });
+/// 进程内健康决策标记：本进程是否已做过全库校验决策。
+/// 三个连接（引擎/监听/图片 worker）只查一次：此前每次开连接都全库扫，
+/// 172MB 库在机械盘上是秒级开销。
+///
+/// 用 AtomicBool 而非 Mutex：只有一个 bool，置位后只读——竞态最多让两个
+/// 连接各查一次（都只是多扫一遍，不会出错）
+static HEALTH_DECIDED: AtomicBool = AtomicBool::new(false);
+
+/// 进程正在退出：退出后不再把「运行中」标记写回去
+/// （否则退出标记可能被后到的连接开启动作改回 0，下次启动白做一次全库校验）
+static EXITING: AtomicBool = AtomicBool::new(false);
 
 /// 打开连接（UI 口径：busy_timeout 1.5s）
 pub fn open_db(path: &Path) -> Result<Connection, String> {
@@ -277,16 +296,7 @@ fn try_open_checked(path: &Path, writer: bool) -> Result<Connection, String> {
     }?;
     // 决策一次（进程内共享）：三个连接各查一次 = 三遍全库扫描，
     // 172MB 库在机械盘上是秒级开销
-    let decided = {
-        let mut cache = HEALTH.lock().expect("health cache poisoned");
-        if cache.decided {
-            true
-        } else {
-            cache.decided = true;
-            false
-        }
-    };
-    if decided {
+    if HEALTH_DECIDED.swap(true, Ordering::Relaxed) {
         mark_running(&conn);
         return Ok(conn);
     }
@@ -318,8 +328,12 @@ fn try_open_checked(path: &Path, writer: bool) -> Result<Connection, String> {
 }
 
 /// 标记「本次进程运行中」（干净退出标记置 0）。标记写失败不影响启动。
-/// 已是 0 时不重写——维护线程每轮都会开连接，无谓的写事务没有意义
+/// 已是 0 时不重写——维护线程每轮都会开连接，无谓的写事务没有意义。
+/// 进程正在退出时跳过：退出路径刚写下的「干净退出」不能被这里改回去
 fn mark_running(conn: &Connection) {
+    if EXITING.load(Ordering::Relaxed) {
+        return;
+    }
     if super::appconfig::get(conn, KEY_CLEAN_EXIT).as_deref() != Some("0") {
         let _ = super::appconfig::set(conn, KEY_CLEAN_EXIT, "0");
     }
@@ -328,6 +342,7 @@ fn mark_running(conn: &Connection) {
 /// 标记「本次进程干净退出」（下次启动可据此决定要不要全库校验）。
 /// 由退出路径调用；写失败只是让下次多做一次校验，无副作用
 pub fn mark_clean_exit(conn: &Connection) {
+    EXITING.store(true, Ordering::Relaxed);
     let _ = super::appconfig::set(conn, KEY_CLEAN_EXIT, "1");
 }
 

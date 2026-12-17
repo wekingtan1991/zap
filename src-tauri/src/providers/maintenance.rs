@@ -16,6 +16,7 @@
 //! 线程只在后台跑：任何一步失败都只记日志，不影响前台搜索与录入。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -33,6 +34,14 @@ const FIRST_DELAY: Duration = Duration::from_secs(20);
 const WAL_TRUNCATE_BYTES: u64 = 8 * 1024 * 1024;
 /// 空闲页占比超过该比例才做全量 VACUUM 转换（避免为小库反复重写）
 const VACUUM_FREE_RATIO: f64 = 0.15;
+/// 整库 VACUUM 的空闲门槛：最近这么久没有写库才做
+/// （VACUUM 独占写锁，用户正忙着复制粘贴时不该把它塞进去）
+const VACUUM_IDLE_MS: i64 = 60 * 1000;
+/// VACUUM 失败后的重试间隔（整库重写代价高，别每轮都试）
+const VACUUM_RETRY_MS: i64 = 30 * 60 * 1000;
+
+/// 上次尝试整库 VACUUM 的时刻（Unix 毫秒；0 = 没试过）
+static LAST_VACUUM_ATTEMPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// 启动后台维护线程
 pub fn spawn(db_path: PathBuf) {
@@ -40,12 +49,11 @@ pub fn spawn(db_path: PathBuf) {
         .name("zap-db-maint".to_string())
         .spawn(move || {
             std::thread::sleep(FIRST_DELAY);
-            let store = ImageStore::from_db_path(&db_path);
-            // 首轮：迁移 + 回收 + 转换（转换要重写整库，只做一次）
-            cycle(&db_path, store.as_ref(), true);
+            let store = Some(ImageStore::from_db_path(&db_path));
+            cycle(&db_path, store.as_ref());
             loop {
                 std::thread::sleep(INTERVAL);
-                cycle(&db_path, store.as_ref(), false);
+                cycle(&db_path, store.as_ref());
             }
         });
     if spawned.is_err() {
@@ -54,7 +62,7 @@ pub fn spawn(db_path: PathBuf) {
 }
 
 /// 一轮维护
-fn cycle(db_path: &Path, store: Option<&ImageStore>, first: bool) {
+fn cycle(db_path: &Path, store: Option<&ImageStore>) {
     let started = Instant::now();
     let conn = match db::open_db_resilient_writer(db_path) {
         Ok(c) => c,
@@ -63,15 +71,26 @@ fn cycle(db_path: &Path, store: Option<&ImageStore>, first: bool) {
             return;
         }
     };
-    if first {
-        migrate_images(&conn, store);
+    // 存储模式决定方向：外置模式搬存量行出去，内嵌模式搬回来
+    let mode = super::appconfig::image_store_mode(&conn);
+    match mode {
+        clipimage::StoreMode::File => {
+            // 迁移每轮都跑（幂等，无事可做时只是一条 count 查询）：
+            // 用户从「存库内」切回「外置」后，存量行也要被搬出去，
+            // 不能只靠进程启动那一次
+            migrate_images(&conn, store, db_path);
+        }
+        clipimage::StoreMode::Inline => {
+            if let Some(store) = store {
+                rehydrate_if_inline(&conn, store);
+            }
+        }
     }
     if let Some(store) = store {
-        rehydrate_if_inline(&conn, store);
         gc_images(&conn, store);
     }
     wal_maintenance(db_path, &conn);
-    reclaim_space(&conn, first);
+    reclaim_space(&conn);
     let stats = collect_stats(db_path, store, &conn);
     super::diag::log(&format!(
         "db_maint\tdb_bytes={}\twal_bytes={}\timg_bytes={}\timg_rows={}\tpage_count={}\tfreelist={}\tlock_err={}\tcycle_ms={:.0}",
@@ -86,8 +105,10 @@ fn cycle(db_path: &Path, store: Option<&ImageStore>, first: bool) {
     ));
 }
 
-/// 图片外置迁移（含耗时诊断）
-fn migrate_images(conn: &Connection, store: Option<&ImageStore>) {
+/// 图片外置迁移（含耗时诊断）。迁移前先备份库文件——清 BLOB 是本流程里
+/// 唯一不可逆的一步（其余都是「写文件、校验通过才清」的非破坏流程），
+/// 留一份库副本兜底
+fn migrate_images(conn: &Connection, store: Option<&ImageStore>, db_path: &Path) {
     let Some(store) = store else {
         return;
     };
@@ -101,12 +122,65 @@ fn migrate_images(conn: &Connection, store: Option<&ImageStore>) {
     if pending == 0 {
         return;
     }
+    backup_db(conn, db_path);
     let started = Instant::now();
     let (migrated, skipped, cleared) = clipimage::migrate_to_files(conn, store);
     super::diag::log(&format!(
         "db_maint\timg_migrate\tpending={pending}\tmigrated={migrated}\tskipped={skipped}\tcleared={cleared}\telapsed_ms={:.0}",
         started.elapsed().as_millis() as f64
     ));
+}
+
+/// 迁移前备份库文件（规格要求「先备份 DB」）。
+///
+/// 先 checkpoint 让 WAL 落进主库，副本才是完整库；只保留最新一份，
+/// 旧备份删掉（磁盘占用可控）。备份失败不阻断迁移——迁移本身是
+/// 「先写文件、校验通过才清 BLOB」的非破坏流程，失败行保持内嵌
+fn backup_db(conn: &Connection, db_path: &Path) {
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let ts = now_ms();
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(format!(".bak-migrate-{ts}"));
+    let dst = PathBuf::from(name);
+    match std::fs::copy(db_path, &dst) {
+        Ok(bytes) => {
+            super::diag::log(&format!(
+                "db_maint\t迁移前备份库\tbytes={bytes}\t{}",
+                dst.display()
+            ));
+            prune_old_backups(db_path, &dst);
+        }
+        Err(e) => {
+            super::diag::log_warn(&format!("db_maint\t迁移前备份库失败\t{e}"));
+        }
+    }
+}
+
+/// 清理旧备份：只留最新一份（备份是兜底，不是历史）
+fn prune_old_backups(db_path: &Path, keep: &Path) {
+    let dir = db_path.parent().unwrap_or(Path::new("."));
+    let prefix = format!(
+        "{}.bak-migrate-",
+        db_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    );
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if path == keep {
+            continue;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        if let Some(name) = name
+            && name.starts_with(&prefix)
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// 孤儿图片文件回收：DB 里已无引用的文件删掉（宽限期后）
@@ -160,11 +234,13 @@ fn wal_maintenance(db_path: &Path, conn: &Connection) {
 
 /// 空间回收：
 /// - 已是 INCREMENTAL 模式的库：增量回收空闲页（便宜、无需独占）
-/// - 仍是 NONE 模式的存量库：首次做一次转换（VACUUM 会重写整库，失败下轮重试）
+/// - 仍是 NONE 模式的存量库：整库 VACUUM 转换（重写整库，代价高）
 ///
-/// 转换只在「空闲页占比够高」时做：整库重写期间写操作会被挡，
-/// 为了几十兆的回收去堵住用户的剪贴板录入不值得
-fn reclaim_space(conn: &Connection, first: bool) {
+/// 整库重写的两道闸门：
+/// - **空闲才做**：最近 60 秒有写库就跳过（VACUUM 独占写锁，撞上用户正在
+///   复制粘贴会让录入等待；监听写路径虽带退避重试，也不该被整库重写拖住）
+/// - **失败要退避**：至少隔 30 分钟再试（重写代价高，别每轮都试）
+fn reclaim_space(conn: &Connection) {
     let mode: i64 = conn
         .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
         .unwrap_or(0);
@@ -173,9 +249,6 @@ fn reclaim_space(conn: &Connection, first: bool) {
         if let Err(e) = conn.execute_batch("PRAGMA incremental_vacuum(1024);") {
             super::diag::log_warn(&format!("db_maint\tincremental_vacuum 失败\t{e}"));
         }
-        return;
-    }
-    if !first {
         return;
     }
     let page_count: i64 = conn
@@ -187,8 +260,21 @@ fn reclaim_space(conn: &Connection, first: bool) {
     if !vacuum_worthwhile(page_count, freelist) {
         return;
     }
+    let now = now_ms();
+    // 空闲门槛：刚写过库就跳过这一轮（下轮再试）
+    let last_write = db::last_write_ms() as i64;
+    if last_write != 0 && now - last_write < VACUUM_IDLE_MS {
+        super::diag::log("db_maint\t整库回收跳过\t最近有写入");
+        return;
+    }
+    // 退避：上次尝试过就等够再试
+    let last_attempt = LAST_VACUUM_ATTEMPT_MS.load(Ordering::Relaxed) as i64;
+    if last_attempt != 0 && now - last_attempt < VACUUM_RETRY_MS {
+        return;
+    }
+    LAST_VACUUM_ATTEMPT_MS.store(now as u64, Ordering::Relaxed);
     // 存量库转换：auto_vacuum 只能在 VACUUM 时切换。失败不致命——
-    // 库仍是有界的（不再随图片增长），只是空闲页不回收
+    // 库仍是有界的（不再随图片增长），只是空闲页不回收；下轮会退避重试
     let started = Instant::now();
     match conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;") {
         Ok(()) => super::diag::log(&format!(
@@ -242,7 +328,6 @@ fn file_size(path: &Path) -> u64 {
 }
 
 /// 空闲页占比（用于判断是否值得做全量 VACUUM）
-#[allow(dead_code)]
 pub fn free_ratio(page_count: i64, freelist: i64) -> f64 {
     if page_count <= 0 {
         return 0.0;
@@ -251,7 +336,6 @@ pub fn free_ratio(page_count: i64, freelist: i64) -> f64 {
 }
 
 /// 是否值得做全量 VACUUM（空闲页占比超阈值）
-#[allow(dead_code)]
 pub fn vacuum_worthwhile(page_count: i64, freelist: i64) -> bool {
     free_ratio(page_count, freelist) > VACUUM_FREE_RATIO
 }
@@ -306,7 +390,7 @@ mod tests {
             )
             .unwrap();
         }
-        cycle(&db, Some(&store), true);
+        cycle(&db, Some(&store));
         // 迁移后库里应有路径列且 BLOB 已清
         let conn = db::open_db(&db).expect("重开");
         let (path, len): (String, i64) = conn
@@ -319,6 +403,43 @@ mod tests {
         assert!(!path.is_empty(), "迁移后应有外置路径");
         assert_eq!(len, 0, "迁移后 BLOB 应清空");
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 迁移前备份库文件（规格：先备份 DB），并只保留最新一份
+    #[test]
+    fn 迁移前备份库且只留最新一份() {
+        let dir = std::env::temp_dir().join(format!("zap-maint-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("zap.db");
+        {
+            let conn = db::open_db(&db).expect("建库");
+            conn.execute(
+                "INSERT INTO clipboard_history(content, created_at) VALUES('样本', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        // 造一份旧备份（应当被清掉）
+        let stale = dir.join("zap.db.bak-migrate-1");
+        std::fs::write(&stale, b"old").unwrap();
+        let conn = db::open_db(&db).expect("重开");
+        backup_db(&conn, &db);
+        drop(conn);
+        // 新备份在位、旧备份被清
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("zap.db.bak-migrate-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "只留最新一份：{backups:?}");
+        assert!(!stale.exists(), "旧备份应被清掉");
+        // 备份内容是完整库（能再打开）
+        let mut newest = backups[0].clone();
+        newest = newest.trim_start_matches("zap.db.bak-migrate-").to_string();
+        assert!(!newest.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -70,7 +70,12 @@ export const STAGE_MAX_CHOICES = [30, 50, 100, 200];
 export const PWD_CLEAR_CHOICES = [0, 30, 45, 60];
 const APPEARANCE_CHOICES = ["dark", "light", "system"];
 /// 图片存储模式（后端 clipimage::StoreMode 的线协议值）
-export const IMAGE_STORE_CHOICES = ["file", "inline"];
+export const IMAGE_STORE_CHOICES: readonly string[] = ["file", "inline"];
+/// 各模式的界面文案（设置页与导入合并共用一份，避免两处各写一套）
+export const IMAGE_STORE_LABELS: Record<string, string> = {
+  file: "外置文件",
+  inline: "存库内",
+};
 /// 落区条停靠角（后端 stagedrop::Corner 的线协议值）
 export const STAGEDROP_POSITION_CHOICES = [
   "bottom_right",

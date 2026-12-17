@@ -152,9 +152,11 @@
 |---|---|---|
 | `db_maint` | `db_bytes` `wal_bytes` `img_bytes` `img_rows` `page_count` `freelist` `lock_err` `cycle_ms` | 每轮一行：库文件/WAL/图片目录体积、图片行数、页数与空闲页、写冲突累计次数、本轮耗时 |
 | `db_maint img_migrate` | `pending` `migrated` `skipped` `cleared` `elapsed_ms` | 图片外置迁移：待迁行数、成功行数、跳过行数（哈希不自洽或写盘失败）、已清空的 BLOB 行数、耗时 |
+| `db_maint 迁移前备份库` | `bytes` | 清 BLOB 前对库文件的备份（只留最新一份 `zap.db.bak-migrate-<ts>`） |
 | `db_maint img_gc` | `removed` | 孤儿图片文件回收：删掉多少个 DB 里已无引用的文件 |
 | `db_maint img_rehydrate` | `pending` `done` `failed` | 回退到「存库内」模式：把外置文件搬回 BLOB 列的结果 |
-| `db_maint auto_vacuum 转换完成/失败` | `elapsed_ms` | 存量库首次转成增量回收模式的结果（要重写整库，失败不影响使用） |
+| `db_maint auto_vacuum 转换完成/失败` | `elapsed_ms` | 存量库转成增量回收模式的结果（要重写整库，失败不影响使用） |
+| `db_maint 整库回收跳过` | — | 最近 60 秒有写库，本轮不做整库 VACUUM（避免独占写锁撞上用户录入） |
 | `[W] db_maint wal_checkpoint 失败` | — | WAL checkpoint 失败（WAL 继续涨，看 `db_maint` 的 `wal_bytes`） |
 
 - **写冲突计数**：`lock_err` 统计所有 `SQLITE_BUSY/LOCKED`。监听与图片 worker

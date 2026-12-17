@@ -119,7 +119,7 @@ impl SearchEngine {
             let conn = self.conn();
             clipimage::row(&conn, id)?
         };
-        clipimage::load_full(&self.images, &row)
+        clipimage::load_full(&self.images, row)
     }
 
     /// 图片表固定/取消固定：clip_pin 走「文本表先命中」的兜底链路，两表

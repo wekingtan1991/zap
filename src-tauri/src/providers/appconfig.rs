@@ -89,6 +89,14 @@ pub fn set(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 图片存储模式（设置项 `image_store`）：读设置 → 解析 → 缺省 File。
+/// 缺键/坏值都按 File 走——设置损坏不该让图片功能瘫掉
+pub fn image_store_mode(conn: &Connection) -> super::clipimage::StoreMode {
+    get(conn, KEY_IMAGE_STORE)
+        .map(|v| super::clipimage::StoreMode::parse(&v))
+        .unwrap_or(super::clipimage::StoreMode::File)
+}
+
 // ---------- 配置文件（导出/导入） ----------
 
 /// 配置文件标识：kind 不符直接拒绝导入

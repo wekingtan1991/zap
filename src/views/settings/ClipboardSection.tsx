@@ -15,6 +15,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Section } from "./Section";
+import { IMAGE_STORE_CHOICES, IMAGE_STORE_LABELS } from "@/lib/configfile";
 import type { AppSettings } from "./types";
 
 interface Props {
@@ -105,8 +106,11 @@ export function ClipboardSection({ st, setSt }: Props) {
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="file">外置文件</SelectItem>
-            <SelectItem value="inline">存库内</SelectItem>
+            {IMAGE_STORE_CHOICES.map((v) => (
+              <SelectItem key={v} value={v}>
+                {IMAGE_STORE_LABELS[v]}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
       </div>

@@ -209,6 +209,29 @@ fn write_dibv5(payload: &[u8]) -> Result<(), String> {
 const CF_DIB: u32 = 8;
 const CF_DIBV5: u32 = 17;
 
+/// 抓取格式优先级：CF_DIBV5 优先（现代应用写图的常见形态，保真还原更有意义），
+/// 其次 CF_DIB
+const CAPTURE_FORMATS: [u32; 2] = [CF_DIBV5, CF_DIB];
+
+/// DIB 载荷的头部尺寸：CF_DIB 是 BITMAPINFOHEADER(40B)，CF_DIBV5 是
+/// BITMAPV5HEADER(124B)。未知格式返回 None
+fn dib_header_size(format: u32) -> Option<usize> {
+    match format {
+        CF_DIB => Some(40),
+        CF_DIBV5 => Some(124),
+        _ => None,
+    }
+}
+
+/// 载荷是否可用：头部尺寸自洽。读回来时校验，避免把截断的字节写回剪贴板
+/// （写坏了用户的剪贴板比不还原更糟）
+fn dib_payload_ok(format: u32, payload: &[u8]) -> bool {
+    match dib_header_size(format) {
+        Some(h) => payload.len() >= h,
+        None => false,
+    }
+}
+
 /// 图片现场（超级面板热键路径保存剪贴板原图用）
 ///
 /// - `Raw`：剪贴板里的 DIB 字节原样保存。**不解码**——arboard 的 get_image
@@ -263,7 +286,7 @@ fn capture_image_raw() -> Option<ImageSnapshot> {
         }
         let mut out = None;
         // CF_DIBV5 优先：它是现代应用写图的常见形态，保真还原更有意义
-        for fmt in [CF_DIBV5, CF_DIB] {
+        for fmt in CAPTURE_FORMATS {
             let Ok(handle) = GetClipboardData(fmt) else {
                 continue;
             };
@@ -278,6 +301,10 @@ fn capture_image_raw() -> Option<ImageSnapshot> {
             }
             let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
             let _ = GlobalUnlock(hglobal);
+            // 头部尺寸不自洽 = 截断/异常载荷，别把它当成有效图片还原回去
+            if !dib_payload_ok(fmt, &bytes) {
+                continue;
+            }
             out = Some(ImageSnapshot::Raw {
                 format: fmt,
                 payload: bytes,
@@ -371,6 +398,34 @@ fn write_raw(format: u32, payload: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dib载荷校验按格式头部尺寸() {
+        assert_eq!(
+            dib_header_size(CF_DIB),
+            Some(40),
+            "CF_DIB 是 BITMAPINFOHEADER"
+        );
+        assert_eq!(
+            dib_header_size(CF_DIBV5),
+            Some(124),
+            "CF_DIBV5 是 BITMAPV5HEADER"
+        );
+        assert_eq!(dib_header_size(999), None, "未知格式没有头部尺寸");
+        // 自洽：头部够大
+        assert!(dib_payload_ok(CF_DIB, &[0u8; 40]));
+        assert!(dib_payload_ok(CF_DIBV5, &[0u8; 124]));
+        // 截断的载荷不可用（写回剪贴板会写坏用户的剪贴板）
+        assert!(!dib_payload_ok(CF_DIB, &[0u8; 39]));
+        assert!(!dib_payload_ok(CF_DIBV5, &[0u8; 123]));
+        assert!(!dib_payload_ok(999, &[0u8; 200]));
+    }
+
+    #[test]
+    fn 抓取格式优先dibv5() {
+        assert_eq!(CAPTURE_FORMATS[0], CF_DIBV5, "现代应用多写 DIBV5");
+        assert_eq!(CAPTURE_FORMATS[1], CF_DIB);
+    }
 
     #[test]
     fn dibv5字节布局与行序翻转() {

@@ -59,9 +59,7 @@ fn image_store_loop(
 ) -> Connection {
     for task in rx {
         // 存储模式随设置走：默认外置到内容寻址文件，切回 inline 则留在库里
-        let mode = super::appconfig::get(&conn, super::appconfig::KEY_IMAGE_STORE)
-            .map(|v| super::clipimage::StoreMode::parse(&v))
-            .unwrap_or(super::clipimage::StoreMode::File);
+        let mode = super::appconfig::image_store_mode(&conn);
         let _ = super::clipimage::store(&conn, &task.rgba, task.width, task.height, &store, mode);
     }
     conn
@@ -85,8 +83,7 @@ pub fn spawn_watcher(db_path: PathBuf) {
                 return;
             }
         };
-        let store = super::clipstore::ImageStore::from_db_path(&worker_path)
-            .unwrap_or_else(|| super::clipstore::ImageStore::new(&worker_path));
+        let store = super::clipstore::ImageStore::from_db_path(&worker_path);
         let _ = image_store_loop(conn, img_rx, store);
     });
     std::thread::spawn(move || {

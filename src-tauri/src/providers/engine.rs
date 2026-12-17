@@ -201,8 +201,7 @@ impl SearchEngine {
             plugins,
             pool,
             in_flight,
-            images: clipstore::ImageStore::from_db_path(db_path)
-                .unwrap_or_else(|| clipstore::ImageStore::new(db_path)),
+            images: clipstore::ImageStore::from_db_path(db_path),
         }
     }
 

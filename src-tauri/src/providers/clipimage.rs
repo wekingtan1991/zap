@@ -44,10 +44,26 @@ pub enum StoreMode {
 impl StoreMode {
     /// 从设置值解析（非法值按默认 File 回落——设置损坏不该让图片功能瘫掉）
     pub fn parse(v: &str) -> Self {
+        Self::parse_strict(v).unwrap_or(StoreMode::File)
+    }
+
+    /// 严格解析：非 file/inline 一律 None。
+    /// 设置落库前用（非法值不该覆盖用户已有的设置），其余读取路径用 parse
+    pub fn parse_strict(v: &str) -> Option<Self> {
         if v.eq_ignore_ascii_case("inline") {
-            StoreMode::Inline
+            Some(StoreMode::Inline)
+        } else if v.eq_ignore_ascii_case("file") {
+            Some(StoreMode::File)
         } else {
-            StoreMode::File
+            None
+        }
+    }
+
+    /// 线协议值（file / inline）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StoreMode::File => "file",
+            StoreMode::Inline => "inline",
         }
     }
 }
@@ -337,7 +353,11 @@ pub fn search_recent(conn: &Connection, limit: usize) -> Vec<(i64, i64, SearchIt
 
 /// 图片行（锁内只取这一份：纯 DB 点查，零文件 IO）。
 /// 拆成「行」与「字节」两段是为了锁纪律（#25）：读文件是磁盘 IO，不能占着
-/// 共享连接锁——搜索与账号库动作都在等这把锁
+/// 共享连接锁——搜索与账号库动作都在等这把锁。
+///
+/// ⚠️ inline 模式（回退通道）下 data 列非空，这里会在锁内拷一份全图字节
+/// （沿用旧实现的行为）。默认的外置模式下 data 恒为空，锁内代价为零；
+/// 真正要根治得给引擎另开一条只读连接，不是本 PR 的范围
 pub struct ImageRow {
     pub width: u32,
     pub height: u32,
@@ -389,29 +409,20 @@ pub fn load_payload(store: &ImageStore, row: &ImageRow) -> Option<Vec<u8>> {
     None
 }
 
-/// 图片行元信息 + 全图（预览面板取数，审计 B3 由按位解包的 6 元组收拢成结构体）
+/// 图片行 + 全图字节（预览面板取数，审计 B3 由按位解包的 6 元组收拢成结构体）。
+/// 行本身内嵌：width/height/size/created_at/pinned 只在行里有一份
 pub struct ImageFull {
-    pub width: u32,
-    pub height: u32,
-    pub size: i64,
-    /// 复制时间（前端格式化「复制于」）
-    pub created_at: i64,
-    /// 固定按钮的初始态
-    pub pinned: bool,
+    /// 行元信息（尺寸/时间/固定态）
+    pub row: ImageRow,
+    /// 全图 PNG 字节
     pub png: Vec<u8>,
 }
 
-/// 图片行 + 字节 → 预览面板负载（文件 IO 在锁外由调用方编排）
-pub fn load_full(store: &ImageStore, row: &ImageRow) -> Option<ImageFull> {
-    let png = load_payload(store, row)?;
-    Some(ImageFull {
-        width: row.width,
-        height: row.height,
-        size: row.size,
-        created_at: row.created_at,
-        pinned: row.pinned,
-        png,
-    })
+/// 图片行 + 字节 → 预览面板负载（文件 IO 在锁外由调用方编排）。
+/// 行按值传入——inline 路径下行里带全图字节，克隆会白拷一份
+pub fn load_full(store: &ImageStore, row: ImageRow) -> Option<ImageFull> {
+    let png = load_payload(store, &row)?;
+    Some(ImageFull { row, png })
 }
 
 /// 库里当前被引用的外置路径集合（GC 扫孤儿用）。path 为空的行不产出条目
@@ -438,25 +449,30 @@ pub fn referenced_paths(conn: &Connection) -> HashSet<String> {
 pub fn migrate_to_files(conn: &Connection, store: &ImageStore) -> (usize, usize, usize) {
     let mut migrated = 0usize;
     let mut skipped = 0usize;
-    let Ok(mut stmt) = conn
-        .prepare("SELECT id, sha256, data FROM clipboard_images WHERE path='' AND length(data)>0")
+    let Ok(mut stmt) =
+        conn.prepare("SELECT id, sha256 FROM clipboard_images WHERE path='' AND length(data)>0")
     else {
         return (0, 0, 0);
     };
-    let rows: Vec<(i64, String, Vec<u8>)> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-            ))
-        })
+    // 先只取 (id, sha256)，**不取字节**：180 张 × 1MB 的 BLOB 一次性读进内存
+    // 就是 180MB 峰值——本 PR 的核心命题恰恰是不该有这种峰值
+    let targets: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
         .into_iter()
         .flatten()
         .flatten()
         .collect();
     drop(stmt);
-    for (id, sha, data) in rows {
+    for (id, sha) in targets {
+        // 逐行取字节：同一时刻只有一张图在内存里
+        let Ok(data) = conn.query_row(
+            "SELECT data FROM clipboard_images WHERE id=?1",
+            params![id],
+            |r| r.get::<_, Vec<u8>>(0),
+        ) else {
+            skipped += 1;
+            continue;
+        };
         // 行内字节与 sha 列必须自洽——不自洽说明这行本来就坏了，动它只会把
         // 损坏传播到文件系统
         if sha256_hex(&data) != sha {
@@ -681,7 +697,7 @@ mod tests {
         let (id, _, _) =
             store(&conn, &sample(600, 400), 600, 400, &files, StoreMode::File).expect("入库");
         let row = row(&conn, id).expect("取行");
-        let png = load_full(&files, &row).expect("取全图").png;
+        let png = load_full(&files, row).expect("取全图").png;
         let out = preview_png(&png).expect("预览");
         assert_eq!(out, png, "最长边不超上限应原样返回不重编码");
         let _ = std::fs::remove_dir_all(&dir);
@@ -701,7 +717,7 @@ mod tests {
         )
         .expect("入库");
         let row = row(&conn, id).expect("取行");
-        let png = load_full(&files, &row).expect("取全图").png;
+        let png = load_full(&files, row).expect("取全图").png;
         let out = preview_png(&png).expect("预览");
         let (w, h, rgba) = decode_png(&out).expect("解码预览图");
         assert_eq!((w, h), (PREVIEW_MAX, 720), "等比压到最长边 1440");
@@ -733,17 +749,21 @@ mod tests {
         let (dir, files) = temp_store("zap-clipimage-meta");
         let (id, w, h) = store(&conn, &sample(6, 3), 6, 3, &files, StoreMode::File).expect("入库");
         let img = row(&conn, id).expect("取行");
-        let meta = load_full(&files, &img).expect("取全图");
-        assert_eq!((meta.width, meta.height), (w, h));
-        assert_eq!(meta.png.len(), meta.size as usize, "size 应等于 PNG 字节数");
-        assert!(meta.created_at > 0);
-        assert!(!meta.pinned);
+        let meta = load_full(&files, img).expect("取全图");
+        assert_eq!((meta.row.width, meta.row.height), (w, h));
+        assert_eq!(
+            meta.png.len(),
+            meta.row.size as usize,
+            "size 应等于 PNG 字节数"
+        );
+        assert!(meta.row.created_at > 0);
+        assert!(!meta.row.pinned);
         // 不存在行号返回 None（已被清理的预览路径据此报错）
         assert!(row(&conn, id + 999).is_none());
         // 固定态随行读取（预览面板固定按钮的初始态）
         super::super::clipboard::pin_toggle(&conn, id).unwrap();
         let img2 = row(&conn, id).expect("取行");
-        assert!(load_full(&files, &img2).unwrap().pinned);
+        assert!(load_full(&files, img2).unwrap().row.pinned);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -971,6 +991,64 @@ mod tests {
         assert!(!files.exists(&path_a), "被淘汰行的文件应回收");
         assert!(files.exists(&path_b), "存活行的文件必须保留");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #26-A 验收口径：180 张图片迁移后逐张可读（= 预览/回贴的取字节路径），
+    /// 且能整体回滚到内嵌形态
+    #[test]
+    fn 一百八十张迁移后逐张可读且可回滚() {
+        let conn = mem_conn();
+        let (dir, files) = temp_store("zap-clipimage-180");
+        // 180 张（64×64，够走通真实流程又不吃测试机内存）
+        let mut originals: Vec<(i64, Vec<u8>)> = Vec::new();
+        for i in 0..180u32 {
+            let mut s = sample(64, 64);
+            // 每张图改一个字节（值与原字节不同）——否则 180 张内容相同会被
+            // sha256 去重成一行，测的就不是「180 张」了
+            let idx = (i as usize) % s.len();
+            s[idx] = ((i + 100) % 251) as u8;
+            let (id, _, _) = store(&conn, &s, 64, 64, &files, StoreMode::Inline).expect("入库");
+            let orig = row(&conn, id).expect("取行").data.clone();
+            originals.push((id, orig));
+        }
+        let (migrated, skipped, cleared) = migrate_to_files(&conn, &files);
+        assert_eq!((migrated, skipped, cleared), (180, 0, 180));
+        // 逐张可读：字节必须逐字节一致（预览/回贴走的就是这条路径）
+        for (id, orig) in &originals {
+            let r = row(&conn, *id).expect("取行");
+            assert!(!r.path.is_empty(), "迁移后应有外置路径");
+            assert!(r.data.is_empty(), "迁移后 BLOB 应清空");
+            let bytes = load_payload(&files, &r).expect("取字节");
+            assert_eq!(&bytes, orig, "迁移必须无损");
+        }
+        // 回滚：搬回内嵌后逐张仍可读
+        let (done, failed) = rehydrate_inline(&conn, &files);
+        assert_eq!((done, failed), (180, 0));
+        for (id, orig) in &originals {
+            let r = row(&conn, *id).expect("取行");
+            assert!(r.path.is_empty(), "回滚后路径应清空");
+            assert_eq!(&r.data, orig, "回滚后字节应一致");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 存储模式解析：宽松（坏值回落默认）与严格（坏值为 None）两种口径
+    #[test]
+    fn 存储模式解析口径() {
+        assert_eq!(StoreMode::parse("inline"), StoreMode::Inline);
+        assert_eq!(StoreMode::parse("file"), StoreMode::File);
+        assert_eq!(
+            StoreMode::parse("INLINE"),
+            StoreMode::Inline,
+            "大小写不敏感"
+        );
+        assert_eq!(StoreMode::parse("garbage"), StoreMode::File, "坏值回落默认");
+        // 严格口径：设置落库前用，坏值不覆盖用户已有设置
+        assert_eq!(StoreMode::parse_strict("inline"), Some(StoreMode::Inline));
+        assert_eq!(StoreMode::parse_strict("file"), Some(StoreMode::File));
+        assert_eq!(StoreMode::parse_strict("garbage"), None);
+        assert_eq!(StoreMode::File.as_str(), "file");
+        assert_eq!(StoreMode::Inline.as_str(), "inline");
     }
 
     /// 同图重抄：旧行还内嵌时顺手切到外置（迁移前抄过的图，再抄一次即完成外置）

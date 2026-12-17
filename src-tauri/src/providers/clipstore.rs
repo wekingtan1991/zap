@@ -38,14 +38,11 @@ impl ImageStore {
         }
     }
 
-    /// 由数据库文件路径构造（`<db 同级目录>/images`）。无父目录时返回 None
-    pub fn from_db_path(db_path: &Path) -> Option<Self> {
-        db_path.parent().map(Self::new)
-    }
-
-    /// 仓库根目录
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// 由数据库文件路径构造（`<db 同级目录>/images`）。无父目录时退回库自身
+    /// 所在目录——调用方不必各自写兜底
+    pub fn from_db_path(db_path: &Path) -> Self {
+        let dir = db_path.parent().unwrap_or(db_path);
+        Self::new(dir)
     }
 
     /// 哈希 → 相对路径（分片目录避免单目录堆几千个文件）
@@ -92,7 +89,8 @@ impl ImageStore {
         std::fs::read(&abs).map_err(|e| format!("读图片文件失败：{e}"))
     }
 
-    /// 文件是否在位
+    /// 文件是否在位（仅测试与诊断用）
+    #[cfg(test)]
     pub fn exists(&self, rel: &str) -> bool {
         self.abs(rel).is_some_and(|p| p.exists())
     }

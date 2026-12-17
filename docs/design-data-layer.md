@@ -50,6 +50,11 @@ schema v3：`clipboard_images` 增列 `path TEXT NOT NULL DEFAULT ''`。
    校验 `sha256(data) == 行内 sha256` → 写文件 → 回读文件校验哈希 → 置 `path`。
    哈希不自洽的行跳过（不把损坏传播到文件系统）。全部行置完后再统一清
    `data` 列——清空前每行都有两份可读，随时可回退。
+   - **先备份库**（规格要求）：清 BLOB 是本流程唯一不可逆的一步，迁移前先
+     checkpoint 再把库文件复制成 `zap.db.bak-migrate-<ts>`，只留最新一份
+   - **逐行取字节**：不一次性把 180MB 的 BLOB 读进内存（同一时刻只有一张图）
+   - **每轮都跑**（幂等，无事可做时只是一条 count 查询）：用户从「存库内」
+     切回「外置」后，存量行也要被搬出去，不能只靠进程启动那一次
 2. **回退**（设置项切到「存库内」）：`clipimage::rehydrate_inline` 把外置文件
    搬回 BLOB 列，zap 完全不依赖图片目录。
 3. **GC**（`clipstore::sweep`）：扫描文件目录，删掉「库引用集合」之外、
@@ -64,7 +69,10 @@ schema v3：`clipboard_images` 增列 `path TEXT NOT NULL DEFAULT ''`。
 | 写冲突 | `busy_timeout=1500`，冲突即丢条目 | 后台写连接 `busy_timeout=5000` + 退避重试（20/60/150ms）；UI 共享连接仍 1.5s 快速失败 |
 | 冲突计数 | 无 | `database is locked` 计数进诊断（`db_maint` 行的 `lock_err`） |
 | WAL | 只在退出 checkpoint | 每 5 分钟 checkpoint，WAL > 8MB 时 TRUNCATE |
-| 空间回收 | 删除不回收 | 新库开 `auto_vacuum=INCREMENTAL`；存量库首次转换（VACUUM，失败下轮重试），之后增量回收 |
+| 空间回收 | 删除不回收 | 新库开 `auto_vacuum=INCREMENTAL`；存量库整库 VACUUM 转换（**空闲才做 + 失败退避 30 分钟**），之后增量回收 |
+
+整库 VACUUM 会独占写锁，两道闸门挡住它撞上用户：最近 60 秒有写库就跳过
+（写库时刻由 `write_retry` 记录），失败后至少隔 30 分钟再试。
 
 坏库自愈不变：开不了或 `quick_check` 非 ok → 三件套隔离改名
 （`zap.db.broken-<ts>`）→ 重建空库继续。
@@ -75,6 +83,7 @@ schema v3：`clipboard_images` 增列 `path TEXT NOT NULL DEFAULT ''`。
 |---|---|---|
 | 超级面板热键路径抓原图 | `arboard::get_image` 解码成 RGBA：DIB 副本 + RGBA 缓冲并存，4K ≈ 66MB | 原样抓 DIB 字节（不解码），写回时逐字节还原；非常规格式才回退 RGBA 路径 |
 | 图片入库队列 | 深度 4（4K RGBA ≈ 130MB 常驻） | 深度 2（≈66MB）+ 入队前像素上限 1600 万（超限拒收并留痕） |
+| 迁移读 BLOB | 一次性 collect 全部内嵌字节（本机 180 张 ≈ 180MB 峰值） | 先取 (id, sha)，再逐行取字节：同一时刻只有一张图在内存 |
 
 ## 6. 验收口径
 

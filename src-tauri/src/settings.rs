@@ -370,12 +370,17 @@ pub(crate) fn save_settings(
         crate::providers::appconfig::KEY_EVERYTHING_AUTOSTART,
         if everything_autostart { "1" } else { "0" }.into(),
     ));
-    // 图片存储模式（#26-A）：只收合法值（file / inline），非法值按默认落库。
+    // 图片存储模式（#26-A）：合法性判定统一走 clipimage::StoreMode（别处不再
+    // 各写一套）。非法值不落库——不能拿脏数据覆盖用户已有的设置。
     // 切到 inline 后由后台维护线程把外置文件搬回库里（回退通道）
     if let Some(mode) = image_store
-        && matches!(mode.as_str(), "file" | "inline")
+        .as_deref()
+        .and_then(crate::providers::clipimage::StoreMode::parse_strict)
     {
-        kvs.push((crate::providers::appconfig::KEY_IMAGE_STORE, mode));
+        kvs.push((
+            crate::providers::appconfig::KEY_IMAGE_STORE,
+            mode.as_str().to_string(),
+        ));
     }
     state.engine.set_many(&kvs)?;
     // 插件开关：逐个写存档并同步原子量（未知 id 直接报错，防前端脏数据静默丢失）
